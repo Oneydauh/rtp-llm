@@ -24,6 +24,31 @@ class EngramViewTest(unittest.TestCase):
         torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
     )
     @torch.inference_mode()
+    def test_gate_with_explicit_compiler_options_preserves_reference_output(self):
+        if torch.cuda.get_device_capability()[0] < 8:
+            self.skipTest("requires native BF16")
+        rng = torch.Generator(device="cuda").manual_seed(954)
+
+        def sample(*shape):
+            return torch.randn(shape, dtype=torch.bfloat16, device="cuda", generator=rng)
+
+        q, k = sample(4, 5120), sample(4, 5120)
+        for rows in (392, 136):
+            h, kv = sample(rows, 4, 5120), sample(rows, 25600)
+            for mask in (None, torch.arange(rows, device="cuda") % 7 != 0):
+                expected = gated_engram_residual(h, kv, q, k, 1e-20, mask)
+                target = h.clone()
+                actual = gated_engram_residual(
+                    target, kv, q, k, 1e-20, mask, out=target,
+                    use_sm100_codegen=True,
+                )
+                self.assertEqual(actual.data_ptr(), target.data_ptr())
+                self.assertTrue(torch.equal(expected, actual))
+
+    @unittest.skipUnless(
+        torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
+    )
+    @torch.inference_mode()
     def test_checkpoint_ownership_does_not_change_gate_dispatch(self):
         from rtp_llm.models_py.new_models.deepseek_v41.engram import OwnedEngram
 

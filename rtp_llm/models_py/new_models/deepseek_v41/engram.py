@@ -290,6 +290,7 @@ class OwnedEngram(Engram, RtpModule):
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse)
         self.embed_tokens = None
+        self._use_sm100_codegen = False
         return result
 
     def process_weights_after_loading(self):
@@ -303,6 +304,13 @@ class OwnedEngram(Engram, RtpModule):
         self.embed_tokens = HostEngramEmbedding(
             self.embed.weight, self.embed.scale, pinned=self._pinned
         )
+        # Keep the SM100 reduction's code-generation contract in the Triton
+        # specialization key. Do not change compiler options for other kernels.
+        self._use_sm100_codegen = False
+        if self.q_weight.is_cuda and torch.version.cuda is not None:
+            from rtp_llm.models_py.new_models.deepseek_v4.cuda_rms import use_native_rms
+
+            self._use_sm100_codegen = use_native_rms(self.q_weight.device)
 
     def forward(self, hidden, hash_ids, token_mask=None):
         if self.embed_tokens is None:

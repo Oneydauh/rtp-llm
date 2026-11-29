@@ -756,6 +756,7 @@ def gated_engram_residual(
     *,
     out: Optional[torch.Tensor] = None,
     normalize_views: bool = False,
+    use_sm100_codegen: bool = False,
 ) -> torch.Tensor:
     """Exact normalized signed-square-root gate used by the reference.
 
@@ -836,6 +837,7 @@ def gated_engram_residual(
                 EPS=eps,
                 BLOCK=8192,
                 enable_fp_fusion=False,
+                **({"num_warps": 4, "ptx_options": "--opt-level=3"} if use_sm100_codegen else {}),
             )
         return out
     tokens, copies, dim = hidden.shape
@@ -986,6 +988,7 @@ class Engram(nn.Module):
             token_mask,
             out=out,
             normalize_views=getattr(self, "_normalize_gate_views", False),
+            use_sm100_codegen=getattr(self, "_use_sm100_codegen", False),
         )
 
 
