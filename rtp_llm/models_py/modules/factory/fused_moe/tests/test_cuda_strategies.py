@@ -1,6 +1,7 @@
 """CUDA strategy tests"""
 
 import unittest
+from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
@@ -164,6 +165,67 @@ def create_moe_config_adapter(
 
 
 class TestExcludedExpertExecution(unittest.TestCase):
+    def test_low_latency_layers_share_engine_capacity_not_layer_quantizer(self):
+        from rtp_llm.models_py.distributed.deepep_wrapper import (
+            DeepEPMode,
+            DeepEPWrapper,
+            init_deepep_wrapper,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.defs.quant_config import (
+            FusedMoEQuantConfig,
+        )
+        from rtp_llm.models_py.modules.factory.fused_moe.impl.cuda.routers.deepep_low_latency_router import (
+            DeepEpLowLatencyRouter,
+        )
+        from rtp_llm.ops import SpeculativeType
+
+        model = create_model_config_without_quant()
+        model.hidden_size, model.expert_num, model.moe_k = 2048, 8, 2
+        pc = create_parallelism_config(ep_size=8, dp_size=8)
+        pc.world_size = 8
+        moe = create_moe_config(use_deepep_low_latency=True)
+        moe.ll_num_max_token = 32
+        engine = SimpleNamespace(
+            hw_kernel_config=None,
+            parallelism_config=pc,
+            moe_config=moe,
+            runtime_config=SimpleNamespace(max_generate_batch_size=32),
+            sp_config=SimpleNamespace(type=SpeculativeType.NONE),
+        )
+        for patterns, expected in (([], 32), (["experts"], 64)):
+            with self.subTest(patterns=patterns):
+                source = CompressedW8A8Int8PerChannelQuantConfig(
+                    ignore_patterns=patterns
+                )
+                model.quant_config = source
+                with patch.object(
+                    DeepEPWrapper, "supported", return_value=True
+                ), patch.object(DeepEPWrapper, "create") as create:
+                    init_deepep_wrapper(engine, model)
+                allocation = create.call_args.args[0]
+                self.assertEqual(allocation.ll_num_max_token_per_rank, expected)
+                with patch.object(
+                    DeepEPWrapper,
+                    "_init_deepep_buffer",
+                    return_value=(DeepEPMode.LOW_LATENCY, object()),
+                ):
+                    wrapper = DeepEPWrapper(None, allocation)
+                with patch.object(DeepEPWrapper, "_initialized", True), patch.object(
+                    DeepEPWrapper, "_instance", wrapper
+                ):
+                    for layer_quant in ((source, None) if patterns else (source,)):
+                        model.quant_config = layer_quant
+                        adapter = MoEConfigAdapter(model, pc, moe, layer_quant)
+                        router = DeepEpLowLatencyRouter(adapter, FusedMoEQuantConfig())
+                        self.assertEqual(
+                            router._num_max_dispatch_tokens_per_rank, expected
+                        )
+                        self.assertIs(adapter.quant_config, layer_quant)
+                    moe.ll_num_max_token = 31
+                    with self.assertRaisesRegex(RuntimeError, "different config"):
+                        DeepEPWrapper.get_instance(MoEConfigAdapter(model, pc, moe))
+                    moe.ll_num_max_token = 32
+
     def test_floating_experts_in_quantized_models_match_unquantized_forward(self):
         model = create_model_config_without_quant()
         model.num_layers = 1

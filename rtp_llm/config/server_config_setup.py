@@ -48,6 +48,25 @@ def finalize_rank_local_deepep_internode(
     )
 
 
+def finalize_auto_weight_only_deepep(moe_config, deep_ep_config, model_config):
+    """Packed integer experts consume normal (token-major) dispatch, not LL tiles."""
+    if (
+        model_config.expert_num > 0
+        and model_config.quant_config is not None
+        and model_config.quant_config.get_method() in ("awq", "gptq", "INT8")
+        and moe_config.moe_strategy == "auto"
+        and moe_config.use_deepep_moe
+        and moe_config.use_deepep_low_latency
+        and not moe_config.use_all_gather
+        and not moe_config.use_mori_ep
+        and deep_ep_config.use_deepep_low_latency is None
+    ):
+        # DeepEP's mode is shared process-wide and cannot be changed after
+        # buffer creation. Only refine an automatic choice; respect overrides.
+        moe_config.use_deepep_low_latency = False
+        logging.info("Selecting normal DeepEP dispatch for weight-only MoE")
+
+
 def auto_configure_deepep(
     moe_config,
     deep_ep_config,

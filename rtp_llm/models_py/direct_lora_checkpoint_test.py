@@ -145,6 +145,23 @@ class DirectAdapterTest(unittest.TestCase):
         self.assertEqual(manager.active_adapters, ())
         self.assertTrue(all(v.item() == 0 for v in weights.values()))
 
+    def test_shared_parameter_aliases_keep_one_base_and_apply_owner_layout(self):
+        self.model.other = Projection()
+        self.model.other.weight = self.model.proj.weight
+        self.model.other.encode_lora_delta = lambda name, delta: -delta
+        other = self.adapter("second", ["other"])
+        self.manager.load("first", self.path)
+        self.manager.load("second", other)
+        self.manager.merge("first", pause_engine=nullcontext)
+        torch.testing.assert_close(self.model.proj.weight, self.base + self.expected_delta)
+        self.manager.merge("second", pause_engine=nullcontext)
+        torch.testing.assert_close(self.model.other.weight, self.base - self.expected_delta)
+        with self.assertRaisesRegex(ValueError, "Conflicting LoRA targets"):
+            self.manager.merge(["first", "second"], pause_engine=nullcontext)
+        self.manager.unmerge(pause_engine=nullcontext)
+        self.assertIs(self.model.other.weight, self.model.proj.weight)
+        torch.testing.assert_close(self.model.proj.weight, self.base)
+
     def test_load_merge_unmerge_unload_preserve_storage(self):
         manager = self.manager
         tensor = self.model.proj.weight

@@ -74,6 +74,10 @@ class HostBackendTest(unittest.TestCase):
                 importlib, "import_module", side_effect=OSError("ABI mismatch")
             ):
                 self.assertIn("ABI mismatch", reason("ROCm"))
+            with patch.object(
+                importlib, "import_module", side_effect=AttributeError("missing binding")
+            ):
+                self.assertIn("missing binding", reason("ROCm"))
 
     def test_matched_runtime_requires_python_and_native_method(self):
         for backend in ("ROCm", "Ppu"):
@@ -133,6 +137,10 @@ class HostBackendTest(unittest.TestCase):
                 # Exercise first resolution on this path, then restore the module.
                 sys.modules.pop("fast_safetensors", None)
                 self.assertEqual(fst._package_build(), (pkg, "ROCm"))
+                # An incomplete .dist-info may be discovered with no Version.
+                # Such metadata does not attest a PPU build.
+                info.joinpath("METADATA").write_text("Name: fast-safetensors\n")
+                self.assertEqual(fst._package_build(), (pkg, None))
 
 
 if __name__ == "__main__":

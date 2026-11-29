@@ -32,6 +32,7 @@ def _experts(
     backend="cutedsl",
     moe_strategy="auto",
     model_type="qwen3_moe",
+    hidden_size=64,
     **source_kwargs,
 ):
     source = ModelOptFp4Config(
@@ -55,7 +56,7 @@ def _experts(
     return BaseMoEExperts(
         num_experts=2,
         top_k=1,
-        hidden_size=64,
+        hidden_size=hidden_size,
         moe_intermediate_size=64,
         tp_size=tp_size,
         tp_rank=tp_rank,
@@ -77,23 +78,24 @@ class _CheckpointModel(RtpModule):
         self.experts = _experts(**config.expert_args)
 
 
-def _weights(online=False):
+def _weights(online=False, hidden_size=64):
     result = {}
     for expert in range(2):
         for index, projection in enumerate(("gate_proj", "up_proj", "down_proj")):
             stem = f"experts.{expert}.{projection}."
+            rows, cols = (hidden_size, 64) if projection == "down_proj" else (64, hidden_size)
             if online:
                 result[stem + "weight"] = (
-                    torch.arange(4096).reshape(64, 64).float().sin()
+                    torch.arange(rows * cols).reshape(rows, cols).float().sin()
                     * (expert + 1)
                     * (index + 1)
                 ).bfloat16()
             else:
                 result[stem + "weight"] = (
-                    torch.arange(2048).reshape(64, 32) + expert * 7 + index
+                    torch.arange(rows * cols // 2).reshape(rows, cols // 2) + expert * 7 + index
                 ).to(torch.uint8)
                 result[stem + "weight_scale"] = torch.full(
-                    (64, 4), 1 + expert + index
+                    (rows, cols // 16), 1 + expert + index
                 ).to(torch.float8_e4m3fn)
                 result[stem + "weight_scale_2"] = torch.tensor(0.25 * (index + 1))
                 result[stem + "input_scale"] = torch.tensor(0.5 * (index + 1))
@@ -167,6 +169,24 @@ class Fp4MoETest(unittest.TestCase):
         self.assertFalse(layer._nvfp4_pending_source_scale)
         self.assertFalse(layer._nvfp4_pending_float)
 
+    def test_fp8_source_survives_reader_buffer_reuse_in_either_order(self):
+        for scale_first in (True, False):
+            with self.subTest(scale_first=scale_first):
+                layer = _experts(online=True, source_fp8_block_size=128)
+                reference = _experts(online=True)
+                for name, value in _weights(True).items():
+                    local = name.removeprefix("experts.")
+                    weight = value.to(torch.float8_e4m3fn)
+                    reference.load_weights({local: (weight.float() * 0.5).bfloat16()})
+                    parts = [(local, weight), (local + "_scale_inv", torch.tensor([[0.5]]))]
+                    for key, borrowed in reversed(parts) if scale_first else parts:
+                        layer.load_weights({key: borrowed})
+                        borrowed.view(torch.uint8).zero_()
+                for name, result in layer.state_dict().items():
+                    self.assertTrue(torch.equal(
+                        result.view(torch.uint8), reference.state_dict()[name].view(torch.uint8)
+                    ), name)
+
     def test_contiguous_recipe_rejects_redundant_placement(self):
         with self.assertRaisesRegex(ValueError, "contiguous logical"):
             _experts(
@@ -188,9 +208,26 @@ class Fp4MoETest(unittest.TestCase):
             save_file(weights, os.path.join(folder, "model.safetensors"))
             loader = NewModelLoader(
                 types.SimpleNamespace(
-                    model_type="fp4_moe_fixture", expert_args=expert_args
+                    model_type="fp4_moe_fixture",
+                    expert_args=expert_args,
+                    expert_num=2,
+                    num_layers=1,
+                    hidden_size=expert_args.get("hidden_size", 64),
+                    moe_inter_size=64,
+                    quant_config=ModelOptFp4Config(
+                        4, 16, not expert_args.get("online", False),
+                        source_fp8_block_size=expert_args.get("source_fp8_block_size"),
+                    ),
+                    eplb_config=types.SimpleNamespace(
+                        redundant_expert=expert_args.get("redundant", 0)
+                    ),
                 ),
-                NewLoaderConfig(device="cpu", load_method="scratch"),
+                NewLoaderConfig(
+                    device="cpu",
+                    load_method="scratch",
+                    ep_size=expert_args.get("ep_size", 1),
+                    ep_rank=expert_args.get("ep_rank", 0),
+                ),
                 model_path=folder,
             )
             with mock.patch.object(
@@ -286,8 +323,8 @@ class Fp4MoETest(unittest.TestCase):
 
     def test_stacked_checkpoint_offline_and_online(self):
         for online in (False, True):
-            weights = _weights(online)
-            expected = self._load(weights, online=online)
+            weights = _weights(online, hidden_size=96)
+            expected = self._load(weights, online=online, hidden_size=96)
             stacked = {}
             names = (
                 ("weight",)
@@ -322,7 +359,7 @@ class Fp4MoETest(unittest.TestCase):
                     if name == "weight_scale"
                     else torch.stack(down)
                 )
-            actual = self._load(stacked, online=online)
+            actual = self._load(stacked, online=online, hidden_size=96)
             for name, expected_tensor in expected.named_parameters():
                 torch.testing.assert_close(
                     dict(actual.named_parameters())[name], expected_tensor
@@ -332,6 +369,62 @@ class Fp4MoETest(unittest.TestCase):
                     dict(actual.named_buffers())[name].reshape(-1).view(torch.uint8),
                     expected_tensor.reshape(-1).view(torch.uint8),
                 )
+
+    def test_vl_transposed_stacks_pack_like_numbered_weights_on_every_ep_rank(self):
+        weights = _weights(True, hidden_size=96)
+        stacked = {}
+        for proj in ("gate_up_proj", "down_proj"):
+            rows = []
+            for i in range(2):
+                key = f"experts.{i}."
+                if proj == "down_proj":
+                    row = weights[key + "down_proj.weight"]
+                else:
+                    row = torch.cat(
+                        [weights[key + p + ".weight"] for p in ("gate_proj", "up_proj")]
+                    )
+                rows.append(row.t())
+            stacked["experts." + proj] = torch.stack(rows)
+        for size, rank in ((1, 0), (2, 0), (2, 1)):
+            with self.subTest(size=size, rank=rank):
+                opts = dict(online=True, hidden_size=96, ep_size=size, ep_rank=rank)
+                expected = self._load(weights, **opts).state_dict()
+                actual = self._load(stacked, **opts).state_dict()
+                self.assertEqual(actual.keys(), expected.keys())
+                for name in actual:
+                    self.assertTrue(torch.equal(
+                        actual[name].view(torch.uint8), expected[name].view(torch.uint8)
+                    ), name)
+
+    def test_encoded_square_fp8_down_stack_keeps_its_linear_layout(self):
+        numbered = {}
+        for name, value in _weights(True).items():
+            numbered[name] = value.to(torch.float8_e4m3fn)
+            numbered[name + "_scale_inv"] = torch.tensor([[0.5]])
+        stacked = dict(numbered)
+        for suffix in ("weight", "weight_scale_inv"):
+            down = [stacked.pop(f"experts.{i}.down_proj.{suffix}") for i in range(2)]
+            stacked[f"experts.down_proj.{suffix}"] = torch.stack(down)
+        for size, rank in ((1, 0), (2, 0), (2, 1)):
+            opts = dict(online=True, source_fp8_block_size=128, ep_size=size, ep_rank=rank)
+            with self.subTest(size=size, rank=rank):
+                expected = self._load(numbered, **opts).state_dict()
+                actual = self._load(stacked, **opts).state_dict()
+                for name in expected:
+                    self.assertTrue(torch.equal(
+                        actual[name].view(torch.uint8), expected[name].view(torch.uint8)
+                    ), name)
+
+    def test_square_stacks_fail_before_ep_discards_their_layout(self):
+        for size in (1, 2):
+            for proj, h in (("gate_up_proj", 128), ("down_proj", 64)):
+                with self.subTest(size=size, proj=proj), self.assertRaisesRegex(
+                    ValueError, "ambiguous"
+                ):
+                    self._load(
+                        {"experts." + proj: torch.ones(2, h, h, dtype=torch.bfloat16)},
+                        online=True, hidden_size=h, ep_size=size,
+                    )
 
     def test_backend_import_failure_is_load_time_error(self):
         method = _experts().quant_method

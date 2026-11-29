@@ -60,9 +60,13 @@ class PpuBackboneLayoutTest(unittest.TestCase):
             embed, head = [os.path.join(root, n + ".safetensors") for n in ("embed", "head")]
             save_file({"embed.weight": matrix}, embed)
             save_file({"head.weight": matrix + 50}, head)
-            for rank, paths in product(range(2), ([embed], [embed, head], [head, embed])):
-                with self.subTest(rank=rank, paths=paths):
+            for role, rank, paths in product(
+                ("deepseek_v4", "deepseek_v4_mtp"), range(2),
+                ([embed], [embed, head], [head, embed]),
+            ):
+                with self.subTest(role=role, rank=rank, paths=paths):
                     model = _VocabTarget(rank)
+                    model.config.model_type = role
                     loader = NewModelLoader(model.config, NewLoaderConfig(device="cpu"), model_path=root)
                     resolve = loader._checkpoint_read_spec_resolver(model, None, None)
                     self.assertFalse(resolve("embed.weight", (8, 4)).is_local_shard)

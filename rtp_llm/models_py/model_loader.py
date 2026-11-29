@@ -27,6 +27,7 @@ from rtp_llm.models_py.borrowed_parameters import (
 from rtp_llm.models_py.expert_placement import (
     ExpertPlacement,
     expert_placement_for_layer,
+    validate_stacked_weight_axes,
 )
 from rtp_llm.models_py.ft_checkpoint import (
     CheckpointTopology,
@@ -276,6 +277,21 @@ class _ExpertRangeFilter:
         suffix = match.group("suffix") or ".weight"
         prefix = match.group("prefix")
         projection = match.group("projection")
+        source = getattr(self._model_config, "quant_config", None)
+        if suffix == ".weight" and (
+            source is None or (
+                not source.is_quanted() and not getattr(source, "source_fp8_block_size", None)
+            )
+        ):
+            # A raw floating-point stack can use either matrix orientation.
+            # Quantized checkpoint formats specify their own axis/packing
+            # contracts and must not be inferred from their storage geometry.
+            validate_stacked_weight_axes(
+                projection,
+                shape[1:],
+                getattr(self._model_config, "hidden_size", None),
+                getattr(self._model_config, "moe_inter_size", None),
+            )
         experts_per_rank = self.num_experts // self.ep_size
         specs = []
         for expert_id in range(self.num_experts):
@@ -699,6 +715,7 @@ class NewModelLoader:
         self.load_config = effective_config
         self._ckpt_files = None
         self._checkpoint_catalog_cache = _CHECKPOINT_CATALOG_UNSET
+        self._finetune_overlay_cache = None
         self._selected_load_method: Optional[NewLoaderLoadMethod] = None
         self._eplb_ft_checkpoint: Optional[FTCheckpoint] = None
         self._w8a8_source = None
@@ -716,10 +733,12 @@ class NewModelLoader:
             if isinstance(self.model_config, dict)
             else getattr(self.model_config, "ptuning_path", "")
         )
-        return FinetuneCheckpointOverlay.discover(
+        self._finetune_overlay_cache = FinetuneCheckpointOverlay.discover(
             directory,
             self._checkpoint_files() if checkpoint_files is None else checkpoint_files,
+            cached=self._finetune_overlay_cache,
         )
+        return self._finetune_overlay_cache
 
     @staticmethod
     def _moe_expert_for_layer(model: nn.Module, layer_id: int) -> RtpModule:
@@ -2154,13 +2173,16 @@ class NewModelLoader:
         if requested == NewLoaderLoadMethod.SCRATCH:
             return requested
         automatic = requested == NewLoaderLoadMethod.AUTO
-        reason = self._fastsafetensors_prerequisite_reason(
-            model,
-            checkpoint_files,
-            automatic=automatic,
-            expert_filter=expert_filter,
-            overlay_only=overlay_only,
-        )
+        # An expected negative probe may select scratch. An exception from a
+        # rank's probe must instead fail all participants before the route vote.
+        with self._checkpoint_preflight(model, requested):
+            reason = self._fastsafetensors_prerequisite_reason(
+                model,
+                checkpoint_files,
+                automatic=automatic,
+                expert_filter=expert_filter,
+                overlay_only=overlay_only,
+            )
         # Most distributed loads must make one consistent backend decision,
         # including replicated TP=1/DP ranks.  A small number of auxiliary
         # modules are intentionally instantiated on only one rank, however;

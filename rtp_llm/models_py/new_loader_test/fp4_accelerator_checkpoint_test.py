@@ -130,6 +130,41 @@ def _weights(recipe):
 
 
 class Fp4AcceleratorCheckpointTest(unittest.TestCase):
+    def _check_trtllm_expert_layout(self):
+        from flashinfer import nvfp4_block_scale_interleave
+        from flashinfer.fused_moe.core import (
+            _maybe_get_cached_w3_w1_permute_indices,
+            get_w2_permute_indices_with_cache,
+        )
+        from rtp_llm.models_py.quant_methods.fp4_moe import _prepare_trtllm
+
+        generator = torch.Generator(device="cuda").manual_seed(42)
+        for gate_up, indices in (
+            (True, _maybe_get_cached_w3_w1_permute_indices),
+            (False, get_w2_permute_indices_with_cache),
+        ):
+            weight, scale = (
+                torch.randint(
+                    256, (3, 256, width), device="cuda",
+                    dtype=torch.uint8, generator=generator,
+                )
+                for width in (128, 16)
+            )
+            w_out, s_out = _prepare_trtllm(
+                weight, scale.view(torch.float8_e4m3fn), gate_up
+            )
+            for i in range(len(weight)):
+                wi = indices({}, weight[i], 128).to(weight.device)
+                si = indices({}, scale[i], 128, num_elts_per_sf=16).to(scale.device)
+                expected_scale = nvfp4_block_scale_interleave(scale[i][si].contiguous())
+                self.assertTrue(torch.equal(w_out[i], weight[i][wi]))
+                self.assertTrue(
+                    torch.equal(
+                        s_out[i].view(torch.uint8),
+                        expected_scale.view(torch.uint8).reshape_as(scale[i]),
+                    )
+                )
+
     def test_real_gpu_scratch_fst_forward(self):
         platform = os.environ.get("FP4_TEST_PLATFORM")
         self.assertIn(platform, ("sm100", "gfx950"), "Use a dedicated platform target")
@@ -139,6 +174,7 @@ class Fp4AcceleratorCheckpointTest(unittest.TestCase):
         if platform == "sm100":
             self.assertIsNone(torch.version.hip)
             self.assertGreaterEqual(torch.cuda.get_device_capability()[0], 10)
+            self._check_trtllm_expert_layout()
             recipes = ("dense", "qkv_cache", "offline", "online")
         else:
             self.assertTrue(torch.version.hip)

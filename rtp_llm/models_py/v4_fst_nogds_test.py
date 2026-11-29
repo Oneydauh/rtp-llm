@@ -29,6 +29,28 @@ class CompletionTest(unittest.TestCase):
         self.assertEqual(reader.wait_read(token), 107)
         transfer.assert_called_once_with(3, gbuf, 4096, 20, 7, "device")
 
+    def test_failed_wait_keeps_extent_until_drain(self):
+        reader, token, transfer, _ = self.run_case(107)
+        reader.reader.wait_read.side_effect = [OSError("wait interrupted"), 107]
+        with self.assertRaisesRegex(OSError, "wait interrupted"):
+            reader.wait_read(token)
+        self.assertIn(token, reader.pending)
+        reader.drain()
+        self.assertFalse(reader.pending)
+        self.assertEqual(reader.reader.wait_read.call_count, 2)
+        transfer.assert_not_called()
+
+    def test_host_completion_must_be_exact_without_cuda_retry(self):
+        for result in (0, 100, 107):
+            with self.subTest(result=result):
+                reader, token, _, _ = self.run_case(result)
+                reader.transfer = None
+                if result == 107:
+                    self.assertEqual(reader.wait_read(token), result)
+                else:
+                    with self.assertRaises(OSError):
+                        reader.wait_read(token)
+
     def test_unexpected_result_or_failed_retry_cannot_publish(self):
         reader, token, transfer, _ = self.run_case(9)
         with self.assertRaises(OSError):
@@ -55,7 +77,7 @@ class CompletionTest(unittest.TestCase):
             ("qwen3", "cuda", "Cuda", True, False, True),
             ("deepseek_v4_mtp", "cuda", "Cuda", True, False, True),
             ("deepseek_v41_dspark", "cuda", "Cuda", True, False, True),
-            ("deepseek_v4", "cpu", "Cpu", True, False, False),
+            ("deepseek_v4", "cpu", "Cpu", True, False, True),
             ("deepseek_v4", "cuda", "ROCm", True, False, False),
             ("deepseek_v4", "cuda", "Cuda", False, False, False),
             ("deepseek_v4", "cuda", "Cuda", True, True, False),

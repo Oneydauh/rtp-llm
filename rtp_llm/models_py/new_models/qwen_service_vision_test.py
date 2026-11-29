@@ -39,6 +39,9 @@ class ServiceVisionCheckpointTest(unittest.TestCase):
             for k, v in self.reference.state_dict().items()
         }
         weights["model.language_model.embed_tokens.weight"] = torch.zeros(2, 3)
+        weights[prefix + "rotary_pos_emb.inv_freq"] = (
+            self.reference.rotary_pos_emb.inv_freq.detach().clone()
+        )
         save_file(weights, str(root / "model.safetensors"))
         with torch.no_grad():
             for p in self.reference.parameters():
@@ -71,6 +74,21 @@ class ServiceVisionCheckpointTest(unittest.TestCase):
                         ),
                     ):
                         torch.testing.assert_close(left, right, rtol=0, atol=0)
+
+    def test_different_derived_rotary_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = self.reference.rotary_pos_emb.inv_freq
+            save_file(
+                {"visual.rotary_pos_emb.inv_freq": source + 1},
+                str(Path(tmp) / "model.safetensors"),
+            )
+            for method in checkpoint_readers("scratch", "fastsafetensors"):
+                with self.subTest(method=method), self.assertRaisesRegex(
+                    ValueError, "Inconsistent derived visual rotary frequencies"
+                ):
+                    load_service_vision(
+                        self.reference, tmp, torch.float32, "cpu", method, prefix="visual."
+                    )
 
     def test_missing_weight_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:

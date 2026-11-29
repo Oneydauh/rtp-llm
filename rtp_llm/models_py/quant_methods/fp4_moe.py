@@ -156,8 +156,7 @@ class ModelOptFp4MoEMethod(FusedMoEMethodBase):
         if self.source_fp8_block_size:
             if tensor.dtype != torch.float8_e4m3fn:
                 raise TypeError("FP8 source weight must use float8_e4m3fn")
-            layer._nvfp4_pending_source[(local_id, projection)] = tensor
-            self._decode_source(layer, local_id, projection)
+            self._consume_fp8_source(layer, local_id, projection, tensor, is_scale=False)
             return True
         expected = (
             (torch.float16, torch.bfloat16, torch.float32)
@@ -181,15 +180,17 @@ class ModelOptFp4MoEMethod(FusedMoEMethodBase):
             self._target(layer, local_id, projection).copy_(sliced)
         return True
 
-    def _decode_source(self, layer, local_id, projection):
+    def _consume_fp8_source(self, layer, local_id, projection, tensor, *, is_scale):
+        """An FST delivery is borrowed. Own only the half waiting for its peer."""
         key = (local_id, projection)
-        if (
-            key not in layer._nvfp4_pending_source
-            or key not in layer._nvfp4_pending_source_scale
-        ):
+        weights = layer._nvfp4_pending_source
+        scales = layer._nvfp4_pending_source_scale
+        pending, peers = (scales, weights) if is_scale else (weights, scales)
+        if key not in peers:
+            pending[key] = tensor.clone()
             return
-        weight = layer._nvfp4_pending_source.pop(key)
-        scale = layer._nvfp4_pending_source_scale.pop(key)
+        peer = peers.pop(key)
+        weight, scale = (peer, tensor) if is_scale else (tensor, peer)
         block = self.source_fp8_block_size
         expected = tuple((size + block - 1) // block for size in weight.shape)
         if weight.ndim != 2 or tuple(scale.shape) != expected:
@@ -250,8 +251,7 @@ class ModelOptFp4MoEMethod(FusedMoEMethodBase):
         if self.source_fp8_block_size and parameter_name == "weight_scale_inv":
             if tensor.ndim != 2 or not tensor.is_floating_point():
                 raise ValueError("FP8 source block scale must be a floating matrix")
-            layer._nvfp4_pending_source_scale[(local_id, projection)] = tensor
-            self._decode_source(layer, local_id, projection)
+            self._consume_fp8_source(layer, local_id, projection, tensor, is_scale=True)
             return True
         if self.online or parameter_name not in self.required_aux_parameters():
             return False
@@ -435,16 +435,15 @@ def _prepare_trtllm(weight, scale, gate_up):
         if gate_up
         else get_w2_permute_indices_with_cache
     )
-    weights, scales, cache = [], [], {}
-    for w, s in zip(weight, scale):
+    weights = weight.new_empty(weight.shape, dtype=torch.uint8)
+    scales = scale.new_empty(scale.shape, dtype=torch.uint8)
+    cache = {}
+    for idx, (w, s) in enumerate(zip(weight, scale, strict=True)):
         wi = findices(cache, w.view(torch.uint8), 128)
         si = findices(cache, s.view(torch.uint8), 128, num_elts_per_sf=16)
-        weights.append(w.view(torch.uint8)[wi.to(w.device)].contiguous())
-        scales.append(
-            nvfp4_block_scale_interleave(
-                s.view(torch.uint8)[si.to(s.device)].contiguous()
-            )
+        weights[idx].copy_(w.view(torch.uint8)[wi.to(w.device)])
+        interleaved = nvfp4_block_scale_interleave(
+            s.view(torch.uint8)[si.to(s.device)].contiguous()
         )
-    return torch.stack(weights), torch.stack(scales).view(
-        torch.float8_e4m3fn
-    ).reshape_as(scale)
+        scales[idx].copy_(interleaved.view(torch.uint8).reshape_as(scales[idx]))
+    return weights, scales.view(torch.float8_e4m3fn)

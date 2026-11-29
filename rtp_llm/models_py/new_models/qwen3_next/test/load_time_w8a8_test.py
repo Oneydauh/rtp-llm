@@ -71,6 +71,37 @@ def _checkpoint(linear):
 
 
 class Qwen35LoadTimeW8A8Test(unittest.TestCase):
+    def test_online_mixed_model_keeps_non_recipe_dense_ffn_floating(self):
+        cfg, raw = _checkpoint(False)
+        cfg.num_layers = 2
+        cfg.hybrid_attention_config.hybrid_attention_types = [
+            HybridAttentionType.NONE
+        ] * 2
+        for key, value in _dense_weights().items():
+            if key.startswith("model.layers.0."):
+                dense_key = key.replace("model.layers.0.", "model.language_model.layers.1.")
+                raw[dense_key] = value.bfloat16()
+        source = CompressedW8A8Int8PerChannelQuantConfig(is_quanted=False)
+        cfg.quant_config = source
+        opts = replace(
+            _load_config(quant_config=QuantizationConfig(source.get_method(), source)),
+            compute_dtype=torch.bfloat16,
+        )
+        with tempfile.TemporaryDirectory() as path:
+            save_file(raw, str(Path(path) / "model.safetensors"))
+            model = NewModelLoader(cfg, opts, model_path=path).load()
+        prefix = "model.language_model.layers.1.mlp."
+        mlp = model.layers[1].mlp
+        expected = torch.cat(
+            [raw[prefix + p + ".weight"] for p in ("gate_proj", "up_proj")]
+        )
+        torch.testing.assert_close(mlp.gate_up_proj.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            mlp.down_proj.weight, raw[prefix + "down_proj.weight"], rtol=0, atol=0
+        )
+        self.assertEqual(model.layers[1].self_attn.o_proj.weight.dtype, torch.int8)
+        self.assertEqual(model.layers[0].mlp.experts.w13.dtype, torch.int8)
+
     def test_stacked_expert_exclusions_share_one_layout(self):
         cfg, raw = _checkpoint(False)
         root = "model.language_model.layers.0.mlp.experts."

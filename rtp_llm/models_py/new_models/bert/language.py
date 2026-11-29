@@ -300,9 +300,11 @@ class BertEncoderOwner(ResidentDecoderOwner, GptModelBase, RtpModule):
         return self._embedding_exports.get(name, name)
 
     def is_nonlocal_online_weight(self, name):
-        # Requests are broadcast to every pipeline stage. Skip only known
-        # embedding leaves on non-owners; unknown names must still fail.
-        return not self.first and self.WEIGHTS_MAPPER.map_name(name) in self._embedding_exports.values()
+        mapped = self.WEIGHTS_MAPPER.map_name(name)
+        if not self.first and mapped in self._embedding_exports.values():
+            return True
+        layer = re.match(r"^encoder\.layer\.(\d+)\.", mapped)
+        return bool(layer and int(layer[1]) < self.hf_depth and int(layer[1]) not in self.owned)
 
     def _input_embeddings(self, inputs):
         """First-stage embedding boundary for specialized encoder modalities."""

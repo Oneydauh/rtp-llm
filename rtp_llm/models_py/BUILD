@@ -463,13 +463,16 @@ py_test(
 py_test(
     name = "checkpoint_source_test",
     srcs = ["checkpoint_source_test.py"],
-    env = {
+    env = checkpoint_reader_test_env({
         "CUDA_VISIBLE_DEVICES": "",
         "HIP_VISIBLE_DEVICES": "",
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
-    },
-    deps = [":new_loader_core"],
+    }),
+    deps = [":new_loader_core", "//rtp_llm:fastsafetensors"] + select({
+        "@//:using_rocm": ["//rtp_llm:fast-safetensors"],
+        "//conditions:default": [],
+    }),
 )
 
 py_test(
@@ -502,7 +505,7 @@ py_test(
     ],
     main = "new_models/deepseek_v41/service_test.py",
     env = ue8m0_test_env(),
-    deps = [":new_weight_loader", "//rtp_llm:models", "//rtp_llm:safetensors", "//rtp_llm:torch"],
+    deps = [":checkpoint_reader_test_support", ":new_weight_loader", "//rtp_llm:models", "//rtp_llm:safetensors", "//rtp_llm:torch"],
 )
 
 # Direct parameter owners use main's existing runtime models/helpers, never a

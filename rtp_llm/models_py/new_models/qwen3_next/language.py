@@ -846,13 +846,23 @@ class Qwen3NextDecoderLayer(RtpModule):
                 prefix=f"{prefix}.mlp",
             )
         else:
+            # The online Qwen MoE recipe converts shared/routed experts and
+            # attention, never ordinary dense FFNs in a mixed-layer checkpoint.
+            dense_quant = cfg["quant_config"]
+            if (
+                dense_quant is not None
+                and dense_quant.quant_type == "W8A8_INT8_PER_CHANNEL_COMPRESSED"
+                and dense_quant.source_config is not None
+                and not dense_quant.source_config.is_quanted()
+            ):
+                dense_quant = None
             self.mlp = Qwen3NextMLP(
                 hidden_size=hidden_size,
                 intermediate_size=cfg["inter_size"],
                 tp_size=cfg["ffn_tp_size"],
                 tp_rank=cfg["ffn_tp_rank"],
                 params_dtype=cfg["params_dtype"],
-                quant_config=cfg["quant_config"],
+                quant_config=dense_quant,
                 prefix=f"{prefix}.mlp",
             )
 

@@ -27,6 +27,8 @@ _LOAD_STATE = (
     "_fused_loaded_parameters",
     "_merged_per_tensor_scales",
     "_qkv_per_tensor_scales",
+    # Incoming HF weights/scales are not the UE8M0 pair in the original FT.
+    "_packed_block_fp8_ft",
 )
 
 

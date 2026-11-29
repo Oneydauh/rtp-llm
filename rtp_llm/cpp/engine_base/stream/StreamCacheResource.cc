@@ -1221,8 +1221,13 @@ bool StreamCacheResource::reuseCache() const {
         // A short prefill and a long prefill can have identical prefix tokens
         // but different rotated keys. Gate both cross-request lookup and
         // publication, including a short request that grew during decode.
+        // Target verification writes KV using the full scoring window, even
+        // when rejection leaves the committed length below the NTK boundary.
+        // Reserve includes its anchor (already counted in seqLength()).
+        const bool initial_prefill = stream_->isContextStream() && stream_->seqLength() == stream_->inputLength();
+        const size_t reserve       = initial_prefill ? 0 : stream_->reserveStep();
         if (!resource_context_.cache_manager->cacheConfig().hasLengthIndependentRope(
-                std::max(stream_->inputLength(), stream_->seqLength()))) {
+                std::max(stream_->inputLength(), stream_->seqLength()), reserve > 0 ? reserve - 1 : 0)) {
             return false;
         }
     }

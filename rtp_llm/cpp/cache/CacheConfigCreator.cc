@@ -330,7 +330,7 @@ CacheConfig createConfigFromDescs(const ModelConfig&       model_config,
     config.cache_min_replay_tokens = std::max(1, model_config.cache_min_replay_tokens);
     config.cache_key_hash_seed     = model_config.cache_key_hash_seed;
     const auto& rope               = model_config.attn_config.rope_config;
-    if (rope.style == RopeStyle::DynamicNTK) {
+    if (rope.style == RopeStyle::DynamicNTK || rope.style == RopeStyle::QwenDynamicNTK) {
         config.length_independent_rope_limit = rope.max_pos;
     }
 

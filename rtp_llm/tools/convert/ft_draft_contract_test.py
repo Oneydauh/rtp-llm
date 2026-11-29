@@ -61,6 +61,12 @@ class DraftExportContractTest(unittest.TestCase):
                 source, out = Path(root, "draft"), Path(root, "ft")
                 source.mkdir()
                 (source / "config.json").write_text(json.dumps(raw))
+                handler = Mock()
+                handler.checkpoint_weight_mappings.return_value = [
+                    ("__custom__.learned", "provider.weight", torch.float32)
+                ]
+                if kind == "qwen_3_dflash":
+                    weights = {**weights, "provider.weight": torch.tensor([1.25, -2.5])}
                 save_file(weights, str(source / "model.safetensors"))
                 if kind == "qwen_3":
                     PreTrainedTokenizerFast(
@@ -75,7 +81,10 @@ class DraftExportContractTest(unittest.TestCase):
                 with patch.object(sys, "argv", [
                     "weights_convert", "--pretrained_model_dir", str(source),
                     "--output_dir_base", str(out),
-                ]), patch("rtp_llm.tools.convert.weights_convert.create_ft_export_job",
+                ]), patch(
+                    "rtp_llm.models.downstream_modules.utils.create_custom_module",
+                    return_value=handler if kind == "qwen_3_dflash" else None,
+                ) as discover, patch("rtp_llm.tools.convert.weights_convert.create_ft_export_job",
                           wraps=create_ft_export_job) as build_job:
                     job.convert(str(out))
                 descriptor, = build_job.call_args.args
@@ -83,6 +92,12 @@ class DraftExportContractTest(unittest.TestCase):
                 self.assertIs(descriptor.moe_pure_tp_preshard, True)
                 self.assertTrue((out / "done").is_file())
                 index = json.loads((out / "model.safetensors.index.json").read_text())["weight_map"]
+                if kind == "qwen_3_dflash":
+                    discover.assert_called_once_with(descriptor.model_config, tokenizer=None)
+                    handler.init.assert_not_called()
+                    custom_key, = [k for k in index if k.endswith(".global.__custom__.learned")]
+                    with safe_open(out / index[custom_key], framework="pt") as shard:
+                        torch.testing.assert_close(shard.get_tensor(custom_key), weights["provider.weight"])
                 for role in (".global.embedding", ".global.lm_head"):
                     self.assertEqual(any(k.endswith(role) for k in index), kind == "qwen_3")
                 key, = [k for k in index if k.endswith(suffix)]

@@ -5,7 +5,7 @@ match NewLoader parameter names or owning devices. This adapter never creates a
 serving model, chooses a loading backend, or installs weights into a model.
 """
 
-from rtp_llm.device import get_device_cls, get_device_type
+from rtp_llm.device import DeviceType, get_device_cls, get_device_type
 from rtp_llm.model_loader.load_config import LoadConfig
 from rtp_llm.model_loader.tensor_source import DatabaseTensorSource
 from rtp_llm.ops import TaskType
@@ -113,6 +113,8 @@ class FTExportWeights:
             raise ValueError(
                 "FT export requires full model depth, not a partial PP stage"
             )
+        # Use the actual export implementation, not the load or destination device.
+        rocm_layout = isinstance(config.exported_device, get_device_cls(DeviceType.ROCm))
         write_ft_shards(
             self._records(device),
             output_dir,
@@ -120,4 +122,8 @@ class FTExportWeights:
             dp_rank=config.dp_rank,
             ep_rank=config.ep_rank,
             head_provenance=self._head_provenance,
+            # These name on-disk ABIs, not the staging or eventual inference device.
+            # The ordinary CPU/CUDA exporter does not apply ROCm weight rewrites.
+            producer_backend="rocm" if rocm_layout else "cuda",
+            swizzle_a=rocm_layout and config.use_swizzleA,
         )

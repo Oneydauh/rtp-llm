@@ -9,6 +9,7 @@ import torch
 
 from rtp_llm.models_py.checkpoint_reader_test_support import checkpoint_readers, requires_native_fst
 from rtp_llm.models_py.expert_placement import ExpertPlacement
+from rtp_llm.models_py.finetune_overlay import FinetuneCheckpointOverlay
 from rtp_llm.models_py.ft_checkpoint import (
     CheckpointTopology,
     FTCheckpoint,
@@ -278,7 +279,7 @@ class RankLocalFTTest(unittest.TestCase):
                 (7, "partial_moe_weights.intermediate_weight.kernel", torch.zeros(4, 64, 16)),
                 (7, "partial_moe_weights.intermediate_weight2.kernel", torch.zeros(4, 16, 32)),
             ]
-            write_ft_shards(records, root)
+            write_ft_shards(records, root, producer_backend="cuda")
             generate_ft_index(root, {"TP_SIZE": 1, "DP_SIZE": 1, "EP_SIZE": 1})
             loader = self._eplb_loader(root, "scratch")
             cfg = loader.model_config
@@ -309,12 +310,8 @@ class RankLocalFTTest(unittest.TestCase):
                     (7, "partial_moe_weights." + name + ".kernel", value[rank*2:rank*2+2])
                     for name, value in (("intermediate_weight", w13), ("intermediate_weight2", w2))
                 ]
-                write_ft_shards(records, root, tp_rank=rank, ep_rank=rank)
+                write_ft_shards(records, root, tp_rank=rank, ep_rank=rank, producer_backend="cuda")
             generate_ft_index(root, {"TP_SIZE": 2, "DP_SIZE": 1, "EP_SIZE": 2})
-            idx = Path(root, "model.safetensors.index.json")
-            metadata = json.loads(idx.read_text())
-            metadata["ft_export_backend"] = "cuda"
-            idx.write_text(json.dumps(metadata))
             for method in checkpoint_readers("scratch", "fastsafetensors"):
                 for rank in range(2):
                     with self.subTest(method=method, rank=rank):
@@ -444,6 +441,28 @@ class RankLocalFTTest(unittest.TestCase):
                 nprocs=2,
                 join=True,
             )
+
+    def test_overlay_reads_only_indexed_names_including_peer_ranks(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.export(d)
+            checkpoint = FTCheckpoint.open(d, CheckpointTopology(tp_size=2, ep_size=2))
+            path = str(Path(d) / "overlay.bin")
+            torch.save({"not_in_index": torch.ones(1)}, path)
+            overlay = FinetuneCheckpointOverlay(path)
+            with patch.object(
+                torch, "load", side_effect=AssertionError("unexpected archive read")
+            ):
+                checkpoint.apply_overlay(overlay)
+            peer_key = "rank_01_00_01.global.embedding"
+            torch.save(
+                {peer_key: torch.tensor([9.0]), "not_in_index": torch.ones(1)}, path
+            )
+            checkpoint.apply_overlay(FinetuneCheckpointOverlay(path))
+            torch.testing.assert_close(
+                checkpoint.read_rank_slice("global.embedding", 1, (slice(None),)),
+                torch.tensor([9.0]),
+            )
+            self.assertNotIn("not_in_index", checkpoint._overlay)
 
     def test_full_export_proves_global_layers_despite_raw_pp_env(self):
         with tempfile.TemporaryDirectory() as d:

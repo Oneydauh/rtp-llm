@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -608,6 +609,8 @@ class LlamaCheckpointFormatsTest(unittest.TestCase):
                 load(root, task_type=TaskType.DENSE_EMBEDDING)
 
     def test_rank_local_ft_without_hf_config(self):
+        from rtp_llm.models_py.ft_checkpoint import FTCheckpoint
+
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             base = values(8, 8)
@@ -625,8 +628,18 @@ class LlamaCheckpointFormatsTest(unittest.TestCase):
                 ]
                 write_ft_shards(records, str(root), tp_rank=rank, ep_rank=0)
             generate_ft_index(str(root), {"TP_SIZE": 2, "DP_SIZE": 1, "EP_SIZE": 1})
+            # A retained raw export is not the source declared by the FT index.
+            # Its head deliberately has different values from the indexed head.
+            write_meta_source(root)
+            read = FTCheckpoint.read
+
+            def no_full_vocab_read(checkpoint, key):
+                self.assertNotIn(key, ("global.embedding", "global.lm_head"))
+                return read(checkpoint, key)
+
             for rank in range(2):
-                model = load(root, 2, rank)
+                with patch.object(FTCheckpoint, "read", no_full_vocab_read):
+                    model = load(root, 2, rank)
                 self.assertIsNone(model.layers[0].self_attn.qkv_proj.bias)
                 torch.testing.assert_close(
                     model.layers[0].self_attn.qkv_proj.weight,

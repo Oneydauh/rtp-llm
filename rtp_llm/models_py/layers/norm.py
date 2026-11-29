@@ -73,11 +73,11 @@ class RMSNorm(RtpModule):
             input_2d = x.reshape(-1, original_shape[-1]).contiguous()
             if getattr(torch.version, "hip", None) is not None:
                 try:
-                    from aiter import rms_norm
+                    from rtp_llm.models_py.modules.base.rocm.rmsnorm import rocm_rms_norm
                 except ImportError as exc:
                     _disable_fused_rmsnorm(exc)
                 else:
-                    output = rms_norm(input_2d, self.weight.data, self.eps)
+                    output = rocm_rms_norm(input_2d, self.weight.data, self.eps)
                     return output.reshape(original_shape)
             else:
                 try:
@@ -174,20 +174,9 @@ class RMSResNorm(RtpModule):
 
         if hidden_states.is_cuda:
             if getattr(torch.version, "hip", None) is not None:
-                from aiter import rmsnorm2d_fwd_with_add
+                from rtp_llm.models_py.modules.base.rocm.rmsnorm import rocm_rms_res_norm
 
-                output = torch.empty_like(hidden_states)
-                residual_out = torch.empty_like(residual)
-                rmsnorm2d_fwd_with_add(
-                    output,
-                    hidden_states,
-                    residual,
-                    residual_out,
-                    self.weight.data,
-                    self.eps,
-                    0,
-                )
-                return output, residual_out
+                return rocm_rms_res_norm(hidden_states, residual, self.weight.data, self.eps)
 
             from flashinfer.norm import fused_add_rmsnorm
 

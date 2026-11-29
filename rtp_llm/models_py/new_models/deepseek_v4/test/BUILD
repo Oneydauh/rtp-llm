@@ -1,6 +1,16 @@
 load("//rtp_llm/models_py:checkpoint_test_platforms.bzl", "ue8m0_test_env", "ue8m0_test_platforms")
 
 py_test(
+    name = "release_moe_header_test",
+    srcs = ["release_moe_header_test.py"],
+    deps = ["//rtp_llm/models_py:new_weight_loader", "//rtp_llm:safetensors", "//rtp_llm:torch"],
+    target_compatible_with = ue8m0_test_platforms(),
+    # Reads headers from the supplied release checkpoint; never downloads it.
+    tags = ["manual", "local"],
+    env_inherit = ["V4_RELEASE_CHECKPOINT"],
+)
+
+py_test(
     name = "cuda_rms_order_test",
     srcs = ["cuda_rms_order_test.py"],
     deps = ["//rtp_llm/models_py:new_weight_loader", "//rtp_llm:torch"],

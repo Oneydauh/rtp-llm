@@ -7,6 +7,23 @@ from functools import lru_cache
 from typing import Any, Optional, Tuple
 
 
+def validate_stacked_weight_axes(
+    projection: str,
+    shape: Tuple[int, ...],
+    hidden: Optional[int],
+    intermediate: Optional[int],
+) -> None:
+    """A square dense expert row cannot identify which checkpoint axis is K."""
+    if not hidden or not intermediate:
+        return
+    rows = 2 * intermediate if projection == "gate_up_proj" else intermediate
+    if rows == hidden and tuple(shape) == (hidden, hidden):
+        raise ValueError(
+            f"stacked {projection} layout is ambiguous for shape {tuple(shape)}; "
+            "use separate, numbered expert projection weights in linear layout"
+        )
+
+
 def _integer(value: Any, name: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}, got {value!r}")

@@ -22,6 +22,7 @@ _PREFIX_ENCODER = re.compile(r"(?:^|\.)prefix_encoder(?:\.|$)")
 class FinetuneCheckpointOverlay:
     def __init__(self, path: str):
         self.path = path
+        self._identity = self._file_identity(path)
         metadata = _unwrap_pytorch_state_dict(
             torch.load(
                 path, map_location="meta", weights_only=True, mmap=_can_map_cpu_archive(path)
@@ -38,8 +39,13 @@ class FinetuneCheckpointOverlay:
                 "runtime; ptuning_path supports ordinary finetune weight overlays only"
             )
 
+    @staticmethod
+    def _file_identity(path):
+        stat = os.stat(path)
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
     @classmethod
-    def discover(cls, directory, base_files):
+    def discover(cls, directory, base_files, cached=None):
         # Match the legacy database: no path, a missing directory, or a directory
         # containing only safetensors does not add a finetune checkpoint.
         if not directory:
@@ -49,6 +55,14 @@ class FinetuneCheckpointOverlay:
             return None
         if os.path.realpath(path) in {os.path.realpath(p) for p in base_files}:
             return None
+        # EPLB asks for the overlay once per staged layer. Cache only names,
+        # never CPU payloads, and rediscover a replaced or updated archive.
+        if (
+            cached is not None
+            and cached.path == path
+            and cached._identity == cls._file_identity(path)
+        ):
+            return cached
         return cls(path)
 
     def base_filter(self, name_filter):
@@ -85,6 +99,11 @@ class FinetuneCheckpointOverlay:
         return BaseExpander()
 
     def weights(self, name_filter=None, read_spec_resolver=None, slice_expander=None):
+        selected = (
+            self.names if name_filter is None else {name for name in self.names if name_filter(name)}
+        )
+        if not selected:
+            return
         # When available, private mmap avoids eagerly copying all expert
         # payloads. Legacy pre-ZIP archives still use weights-only eager load.
         payload = torch.load(
@@ -92,9 +111,7 @@ class FinetuneCheckpointOverlay:
         )
         state = _unwrap_pytorch_state_dict(payload)
         for name in state:
-            if name not in self.names or (
-                name_filter is not None and not name_filter(name)
-            ):
+            if name not in selected:
                 continue
             tensor = state[name]
             if slice_expander is not None and slice_expander.handles_safetensor(name):

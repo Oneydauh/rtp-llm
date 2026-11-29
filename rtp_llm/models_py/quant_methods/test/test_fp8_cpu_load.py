@@ -113,9 +113,9 @@ class CpuFp8LoadTest(unittest.TestCase):
         from rtp_llm.resident_weights import GLOBAL_SCOPE
 
         class Decoder(ResidentDecoderOwner, RtpModule):
-            def __init__(self, tp, m):
+            def __init__(self, tp, m, block):
                 super().__init__()
-                source = Fp8BlockWiseQuantConfig(group_size=64, is_quanted=True)
+                source = Fp8BlockWiseQuantConfig(group_size=block, is_quanted=True)
                 cfg = types.SimpleNamespace(
                     activation_type="SiGLU", quant_config=source
                 )
@@ -138,18 +138,18 @@ class CpuFp8LoadTest(unittest.TestCase):
 
         # TP1 ends both source and destination tiles mid-projection. TP2 reads
         # only this rank's scale rows/columns through the scratch fast path.
-        for tp, m in ((1, 160), (2, 384)):
-            with self.subTest(tp=tp), tempfile.TemporaryDirectory() as root:
-                model = Decoder(tp, m)
+        for tp, m, block in ((1, 160, 64), (2, 384, 64), (1, 160, 128)):
+            with self.subTest(tp=tp, block=block), tempfile.TemporaryDirectory() as root:
+                model = Decoder(tp, m, block)
                 leaf = model.experts
                 hf, expected = {}, {}
                 for i, p in enumerate(leaf.PROJ_NAMES):
                     n, k = (128, m) if p == "down_proj" else (m, 128)
-                    nr, nc = math.ceil(n / 64), math.ceil(k / 64)
+                    nr, nc = math.ceil(n / block), math.ceil(k / block)
                     scale = 2.0 ** ((torch.arange(nr * nc).reshape(nr, nc) % 4) + i)
                     hf[f"0.{p}.weight_scale_inv"] = scale
                     hf[f"0.{p}.weight"] = torch.ones(n, k).to(torch.float8_e4m3fn)
-                    decoded = scale.repeat_interleave(64, 0).repeat_interleave(64, 1)
+                    decoded = scale.repeat_interleave(block, 0).repeat_interleave(block, 1)
                     expected[p] = decoded[:n, :k].chunk(tp, int(p == "down_proj"))[-1]
                 path = f"{root}/model.safetensors"
                 save_file(hf, path)
@@ -207,7 +207,7 @@ class CpuFp8LoadTest(unittest.TestCase):
                 with self.subTest(worker="cold"):
                     check_layout(leaf)
                 with self.subTest(worker="warm"):
-                    warm = Decoder(tp, m)
+                    warm = Decoder(tp, m, block)
                     resident_checkpoint.restore(
                         warm, manager, entries, "cpu", construction=state
                     )

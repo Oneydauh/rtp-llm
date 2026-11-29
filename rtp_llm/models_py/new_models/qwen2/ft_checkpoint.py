@@ -41,6 +41,23 @@ def _validate_cache_reciprocal(value):
         )
 
 
+def uses_swizzled_dense_ft(checkpoint):
+    swizzle_flags = set()
+    for key, value in checkpoint.env_params.items():
+        normalized = key.lower().replace("_", "")
+        if normalized == "useswizzlea":
+            if str(value).lower() not in ("0", "1", "false", "true", ""):
+                raise ValueError("FT use_swizzleA metadata must be a boolean")
+            swizzle_flags.add(str(value).lower() in ("1", "true"))
+        if normalized == "armgemmusekai" and str(value).lower() not in (
+            "0", "false", "none", "",
+        ):
+            raise ValueError("Historical ARM Kai FT layout has no current-main decoder")
+    if len(swizzle_flags) > 1:
+        raise ValueError("Conflicting FT use_swizzleA metadata")
+    return True in swizzle_flags
+
+
 def load_dense_ft_checkpoint(model, checkpoint):
     if type(model).__name__ not in (
         "Qwen1ForCausalLM",
@@ -74,23 +91,7 @@ def load_gqa_ffn_ft_checkpoint(
 
     fp8_methods = (Fp8LinearMethod, Fp8PerChannelLinearMethod, Fp8BlockLinearMethod)
 
-    swizzle_flags = set()
-    for key, value in checkpoint.env_params.items():
-        normalized = key.lower().replace("_", "")
-        if normalized == "useswizzlea":
-            if str(value).lower() not in ("0", "1", "false", "true", ""):
-                raise ValueError("FT use_swizzleA metadata must be a boolean")
-            swizzle_flags.add(str(value).lower() in ("1", "true"))
-        if normalized == "armgemmusekai" and str(value).lower() not in (
-            "0",
-            "false",
-            "none",
-            "",
-        ):
-            raise ValueError("Historical ARM Kai FT layout has no current-main decoder")
-    if len(swizzle_flags) > 1:
-        raise ValueError("Conflicting FT use_swizzleA metadata")
-    swizzled = True in swizzle_flags
+    swizzled = uses_swizzled_dense_ft(checkpoint)
 
     def kernel(values):
         value = _transpose(values)
@@ -261,7 +262,7 @@ def load_gqa_ffn_ft_checkpoint(
     ):
         raise ValueError("FT import requires matching embedding/head TP topology")
 
-    def embedding_rows(_):
+    def embedding_rows():
         # OldLoader shards embedding on hidden, NewLoader on vocabulary. Read
         # only this rank's destination vocabulary rows from each peer shard.
         rows, hidden = embedding.vocab_size, embedding.embedding_dim
@@ -284,7 +285,7 @@ def load_gqa_ffn_ft_checkpoint(
             )
         return embedding.prepare_local_checkpoint_weight(torch.cat(chunks, dim=1))
 
-    def head_rows(_):
+    def head_rows():
         # sp_0_pad8 partitions padded vocabulary, which changes rank boundaries.
         # A tied source may have more rows than the configured output vocabulary.
         # Read the source's actual shard stride, not the destination's padding.
@@ -376,12 +377,16 @@ def load_gqa_ffn_ft_checkpoint(
     if embedding is not None and "embed_tokens.weight" not in preserved:
         bindings.append(
             RuntimeTensorBinding(
-                ("global.embedding",), "embed_tokens.weight", embedding_rows
+                ("global.embedding",), "embed_tokens.weight", _identity,
+                read=lambda: (embedding_rows(),),
             )
         )
     if head is not None and "lm_head.weight" not in preserved:
         bindings.append(
-            RuntimeTensorBinding(("global.lm_head",), "lm_head.weight", head_rows)
+            RuntimeTensorBinding(
+                ("global.lm_head",), "lm_head.weight", _identity,
+                read=lambda: (head_rows(),),
+            )
         )
     if model.norm is not None:
         bindings.append(

@@ -170,6 +170,30 @@ class _MTPCheckpointFixture(unittest.TestCase):
 
 
 class Qwen2MTPLoadTest(_MTPCheckpointFixture):
+    def test_rocm_ft_fusion_projection_preserves_source_orientation(self):
+        from rtp_llm.models_py.ft_checkpoint import CheckpointTopology, FTCheckpoint
+        from rtp_llm.models_py.new_models.qwen2.ft_checkpoint import uses_swizzled_dense_ft
+        from rtp_llm.models_py.new_models.qwen2_mtp.ft_checkpoint import _fusion_projection
+        from rtp_llm.tools.convert.ft_export_metadata import generate_ft_index
+        from rtp_llm.tools.convert.ft_export_writer import write_ft_shards
+        from rtp_llm.utils.swizzle_utils import swizzle_tensor
+
+        h = 32
+        expected = torch.arange(h * 2 * h, dtype=torch.float32).reshape(h, 2 * h)
+        hidden = torch.arange(2 * h, dtype=expected.dtype).unsqueeze(0)
+        key = "multi_tokens_predict_eh_proj.weight"
+        for source in (expected, expected.T):
+            for packed in (False, True):
+                with self.subTest(shape=source.shape, packed=packed), tempfile.TemporaryDirectory() as root:
+                    payload = swizzle_tensor(source.T, False).T if packed else source
+                    write_ft_shards([(0, key, payload)], root, producer_backend="rocm", swizzle_a=packed)
+                    generate_ft_index(root, {"TP_SIZE": 1})
+                    checkpoint = FTCheckpoint.open(root, CheckpointTopology())
+                    weight = _fusion_projection(checkpoint.read("layers.0." + key), h,
+                                                expected.dtype, uses_swizzled_dense_ft(checkpoint))
+                    torch.testing.assert_close(weight, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(hidden @ weight.T, hidden @ expected.T, rtol=0, atol=0)
+
     def test_dense_mtp_real_config_with_ep(self):
         from rtp_llm.models.qwen_v2 import QwenV2MTP
 

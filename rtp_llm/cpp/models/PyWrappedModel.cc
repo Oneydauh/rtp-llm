@@ -44,16 +44,21 @@ public:
     explicit RuntimeWeightReadGuard(const py::object& model) {
         py::gil_scoped_acquire acquire;
         if (py::hasattr(model, "_weight_update_lock")) {
-            lock_ = model.attr("_weight_update_lock");
-            lock_.attr("acquire")();
+            auto lock = model.attr("_weight_update_lock").cast<py::object>();
+            lock.attr("acquire")();
+            lock_ = std::move(lock);
         }
     }
 
-    ~RuntimeWeightReadGuard() {
+    ~RuntimeWeightReadGuard() noexcept {
         py::gil_scoped_acquire acquire;
         if (lock_) {
-            lock_.attr("release")();
-            lock_ = py::object();
+            auto lock = std::move(lock_);
+            try {
+                lock.attr("release")();
+            } catch (py::error_already_set& error) {
+                error.discard_as_unraisable("RuntimeWeightReadGuard::~RuntimeWeightReadGuard");
+            }
         }
     }
 

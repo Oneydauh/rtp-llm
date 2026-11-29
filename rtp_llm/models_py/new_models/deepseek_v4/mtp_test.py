@@ -99,6 +99,34 @@ def _service(root, method, device, config):
 
 class V4MtpCheckpointTest(unittest.TestCase):
 
+    def test_owned_mtp_without_explicit_head_uses_root_embedding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cfg, values = _tiny(root)
+            cfg.tie_word_embeddings = True
+            del values["head.weight"]
+            # Draft-local shadows must not replace the target vocabulary.
+            values["mtp.0.embed.weight"] = torch.zeros_like(values["embed.weight"])
+            save_file(values, str(root / "model.safetensors"))
+            for method in ("scratch", "fastsafetensors"):
+                load = NewLoaderConfig(
+                    device="cpu", compute_dtype=torch.bfloat16, load_method=method,
+                    parallelism_config=ParallelismConfig(), max_generate_batch_size=2,
+                )
+                owner = get_model_class(cfg.model_type)(cfg, load)
+                reader = NewModelLoader(cfg, load, model_path=folder)
+                include = owner.checkpoint_weight_name_filter()
+                resolve = reader._checkpoint_read_spec_resolver(owner, include, None)
+                files = reader._checkpoint_files()
+                items = (
+                    get_all_weights(files, name_filter=include, read_spec_resolver=resolve)
+                    if method == "scratch"
+                    else reader._fastsafetensors_weights_iterator(files, "cpu", include, None, resolve)
+                )
+                owner.load_weights(items)
+                reader._validate_loaded_weights(owner)
+                torch.testing.assert_close(owner.v4.head.weight, values["embed.weight"], rtol=0, atol=0)
+
     def test_ft_projection_bytes_and_legacy_exact_scale(self):
         from rtp_llm.models_py.ft_checkpoint import CheckpointTopology, FTCheckpoint
 

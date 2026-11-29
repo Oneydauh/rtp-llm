@@ -207,6 +207,13 @@ def _rank_decision(rank, root, init):
                 missing.load()
             assert missing.loaded_method is None
             consumer = _loader(root, "cpu", load_method=method)
+            with patch.object(
+                consumer, "_fastsafetensors_prerequisite_reason",
+                side_effect=TypeError("backend probe failed") if rank else None,
+                return_value=None,
+            ), case.assertRaisesRegex(RuntimeError, "rank 1: TypeError: backend probe failed"):
+                consumer.load()
+            case.assertIsNone(consumer.loaded_method)
             failed_import = patch("rtp_llm.models_py.model_loader.get_model_class",
                                   side_effect=ImportError("missing owner backend")) if rank else ExitStack()
             with failed_import, case.assertRaisesRegex(RuntimeError, "rank 1: ImportError: missing owner backend"):
@@ -335,6 +342,30 @@ class DefaultFstRouteTest(_CheckpointCase):
         loader = _loader(self.root, device="cpu", load_method=Method.SCRATCH)
         loader.model_config["ptuning_path"] = str(overlay)
         torch.testing.assert_close(loader.load().weight, self.expected + 10)
+
+    def test_overlay_reloads_only_matching_payload_and_refreshes_replaced_archive(self):
+        directory = self.root / "overlay"
+        directory.mkdir()
+        path = directory / "pytorch_model.bin"
+        loader = _loader(self.root, device="cpu", load_method=Method.SCRATCH)
+        loader.model_config["ptuning_path"] = str(directory)
+        for zip_format in (False, True):
+            with self.subTest(zip_format=zip_format):
+                replacement = directory / "replacement"
+                torch.save({"layer0.weight": self.expected}, replacement,
+                           _use_new_zipfile_serialization=zip_format)
+                os.replace(replacement, path)
+                overlay = loader._finetune_overlay()
+                self.assertEqual(overlay.names, {"layer0.weight"})
+                with patch.object(torch, "load", side_effect=AssertionError("unneeded read")):
+                    self.assertIs(loader._finetune_overlay(), overlay)
+                    self.assertEqual(list(overlay.weights(lambda n: n.startswith("layer1."))), [])
+                torch.save({"layer1.weight": self.expected + 1}, replacement,
+                           _use_new_zipfile_serialization=zip_format)
+                os.replace(replacement, path)
+                updated = loader._finetune_overlay()
+                self.assertEqual(updated.names, {"layer1.weight"})
+                torch.testing.assert_close(dict(updated.weights())["layer1.weight"], self.expected + 1)
 
     def test_overlay_can_supply_entire_local_stage_but_not_hide_missing_weights(self):
         overlay = self.root / "overlay"
@@ -511,6 +542,33 @@ def _shared_fst_dispatch_failure(rank, root, store):
 
 
 class DefaultFstNativeReaderTest(_CheckpointCase):
+    def test_native_range_rejects_wrong_positive_completion(self):
+        from rtp_llm.models_py.fst_range_reader import native_host_reader, read_host_extent
+        from fastsafetensors import cpp
+
+        real = native_host_reader(cpp)
+        output = torch.zeros(8, dtype=torch.uint8)
+        buffer = cpp.gds_device_buffer(output.data_ptr(), output.numel(), False)
+        with tempfile.TemporaryFile() as f:
+            f.write(b"abcdefgh")
+            f.flush()
+            read_host_extent(real, f.fileno(), buffer, 2, 3, 4, name="real")
+            self.assertEqual(bytes(output.tolist()), b"\0\0\0\0cde\0")
+            with self.assertRaisesRegex(OSError, "FST range read failed"):
+                read_host_extent(real, f.fileno(), buffer, 7, 3, 0, name="short")
+            wrong = SimpleNamespace(submit_read=lambda *args: 1, wait_read=lambda token: output.data_ptr())
+            with self.assertRaisesRegex(OSError, "FST range read failed"):
+                read_host_extent(wrong, f.fileno(), buffer, 2, 3, 4, name="wrong")
+
+    def test_scatter_without_source_list_preserves_non_source_rank(self):
+        from rtp_llm.models_py.fastsafetensors_read_spec import _Float8SafeProcessGroup
+
+        observed = []
+        group = SimpleNamespace(scatter=lambda *args: observed.append(args))
+        tensor = SimpleNamespace(real_tensor=torch.ones(4))
+        _Float8SafeProcessGroup(group).scatter(tensor, None, 1)
+        self.assertEqual(observed, [(tensor, [], 1)])
+
     def test_shared_fst_dispatch_failure_preserves_peer_collectives(self):
         save_file({"bias": self.expected}, str(self.root / "other.safetensors"))
         torch.multiprocessing.spawn(
@@ -666,6 +724,23 @@ class DefaultFstNativeReaderTest(_CheckpointCase):
         model = loader.load()
         self.assertEqual(loader.loaded_method, Method.FASTSAFETENSORS)
         torch.testing.assert_close(model.weight, self.expected)
+
+    def test_explicit_native_cpu_rejects_short_full_file_read(self):
+        from rtp_llm.models_py.v4_fst_nogds import _CheckedReader
+
+        loader = _loader(self.root, "cpu", load_method=Method.FASTSAFETENSORS)
+        submit = _CheckedReader.submit_read
+        attempts = []
+
+        def past_eof(reader, fd, buf, offset, size, destination):
+            attempts.append(size)
+            return submit(reader, fd, buf, os.fstat(fd).st_size, size, destination)
+
+        with patch.object(_CheckedReader, "submit_read", past_eof):
+            with self.assertRaises((OSError, RuntimeError)):
+                loader.load()
+        self.assertTrue(attempts)
+        self.assertIsNone(loader.loaded_method)
 
     def test_failure_after_auto_fst_read_does_not_reopen_scratch(self):
         loader = _loader(self.root, load_method=Method.AUTO)

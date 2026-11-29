@@ -28,14 +28,19 @@ def generate_ft_index(
         raise ValueError(f"No safetensors shards in {output_path}")
     weight_map = {}
     head_sources = set()
+    producer_layouts = set()
     total_size = 0
     for name in files:
         path = os.path.join(output_path, name)
         total_size += os.path.getsize(path)
         with safe_open(path, framework="pt") as checkpoint:
+            metadata = checkpoint.metadata() or {}
+            producer_layouts.add(
+                (metadata.get("ft_export_backend"), metadata.get("ft_swizzle_a"))
+            )
             for key in checkpoint.keys():
                 if key.endswith(".global.lm_head"):
-                    head_sources.add((checkpoint.metadata() or {}).get("ft_lm_head_source"))
+                    head_sources.add(metadata.get("ft_lm_head_source"))
                 if key in weight_map:
                     raise ValueError(
                         f"Duplicate FT tensor {key} in {weight_map[key]} and {name}"
@@ -76,6 +81,17 @@ def generate_ft_index(
             if key in env_params
         },
     }
+    if len(producer_layouts) != 1:
+        raise ValueError("FT producer layout differs between shards")
+    backend, swizzle = producer_layouts.pop()
+    if (backend, swizzle) != (None, None):
+        if backend not in ("cuda", "rocm") or swizzle not in ("0", "1"):
+            raise ValueError("Invalid FT producer layout metadata")
+        if backend != "rocm" and (swizzle == "1" or preshuffled):
+            raise ValueError("Canonical FT producer cannot publish ROCm-reordered weights")
+        index["ft_export_backend"] = backend
+        if swizzle == "1":
+            index["__env__params__"]["USE_SWIZZLEA"] = True
     if module_metadata is not None:
         index["module_export_metadata"] = dict(module_metadata)
     if head_sources and head_sources != {None}:

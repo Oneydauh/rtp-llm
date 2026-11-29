@@ -9,6 +9,7 @@ from rtp_llm.config.engine_config import EngineConfig, update_worker_addrs
 from rtp_llm.config.log_config import get_log_path
 from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES
 from rtp_llm.config.py_config_modules import PyEnvConfigs
+from rtp_llm.config.server_config_setup import finalize_auto_weight_only_deepep
 from rtp_llm.distribute.distributed_server import DistributedServer, get_world_info
 from rtp_llm.metrics import kmonitor
 from rtp_llm.model_factory import ModelFactory
@@ -106,6 +107,9 @@ class BackendManager(object):
         ModelFactory.update_engine_config_from_model_config(
             engine_config=engine_config,
             model_config=model_config,
+        )
+        finalize_auto_weight_only_deepep(
+            engine_config.moe_config, self.py_env_configs.deep_ep_config, model_config
         )
         self._distributed_server.validate_pp_partition_consistency(
             engine_config.parallelism_config

@@ -20,6 +20,7 @@ from rtp_llm.models_py.new_models.deepseek_v4.load_geometry import (
     validate_load_groups,
     validate_v4_static_placement,
 )
+from rtp_llm.models_py.new_models.deepseek_v4.handler_owner import V4TargetHandlerOwner
 
 
 class _BackboneMapper:
@@ -147,7 +148,11 @@ class OwnedV4ModelMixin:
 
     @property
     def tied_target_vocabulary(self):
-        return self.config.model_type == "deepseek_v4" and self.config.tie_word_embeddings
+        # Native MTP reads the same root vocabulary as its target but owns
+        # its parameters. DSpARK instead borrows target storage explicitly.
+        return self.v4.head is not None and self.config.model_type in (
+            "deepseek_v4", "deepseek_v4_mtp"
+        ) and self.config.tie_word_embeddings
 
     def allow_checkpoint_read_spec(self, checkpoint_name):
         # PPU embedding splits hidden columns; the head selects token rows.
@@ -170,11 +175,13 @@ class OwnedV4ModelMixin:
         RtpModule.load_weights(self, self.WEIGHTS_MAPPER.apply(with_tied_head()))
 
     def runtime_weight_view(self):
-        return {
+        result = {
             "embedding": self.v4.embed.weight,
-            "lm_head": self.v4.head.weight,
             "final_layernorm.gamma": self.v4.norm.weight,
         }
+        if self.v4.head is not None:
+            result["lm_head"] = self.v4.head.weight
+        return result
 
     def _runtime_weight_device(self):
         return self.v4.layers[0].attn.wkv.weight.device
@@ -211,5 +218,5 @@ class OwnedV4ModelMixin:
             raise RuntimeError("Owned V4 must never carry a legacy ModelWeights source")
 
 
-class DeepSeekV4ForCausalLM(OwnedV4ModelMixin, DeepSeekV4Model, RtpModule):
+class DeepSeekV4ForCausalLM(V4TargetHandlerOwner, OwnedV4ModelMixin, DeepSeekV4Model, RtpModule):
     """Direct Flash/Pro parameters with the original target execution path."""

@@ -178,11 +178,13 @@ class OwnedV41Mixin:
         RtpModule.load_weights(self, self.WEIGHTS_MAPPER.apply(items))
 
     def runtime_weight_view(self):
-        return {
+        result = {
             "embedding": self.v4.embed.weight,
-            "lm_head": self.v4.head.weight,
             "final_layernorm.gamma": self.v4.norm.weight,
         }
+        if self.v4.head is not None:
+            result["lm_head"] = self.v4.head.weight
+        return result
 
     def _runtime_weight_counts(self):
         return len(self.v4.layers), 0 if self.v4.commit_only else 3

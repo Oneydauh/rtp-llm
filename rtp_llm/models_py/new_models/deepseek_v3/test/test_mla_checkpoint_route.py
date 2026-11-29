@@ -4,7 +4,9 @@ import json
 import os
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from safetensors import safe_open
@@ -108,6 +110,49 @@ class MlaCheckpointRouteTest(unittest.TestCase):
 
     def test_native_fst_projection(self):
         self._run_case(self.cfg, self.weights, NewLoaderLoadMethod.FASTSAFETENSORS)
+
+    @torch.inference_mode()
+    def test_forward_releases_temporary_projections_at_the_last_consumer(self):
+        for rank in (0, 4):
+            with self.subTest(q_lora_rank=rank):
+                cfg = dict(self.cfg, q_lora_rank=rank)
+                layer = DeepSeekV32MlaAttention(**attention_kwargs(cfg))
+                refs = {}
+
+                def keep_ref(name):
+                    def hook(module, inputs, output):
+                        refs[name] = weakref.ref(output)
+
+                    return hook
+
+                q_width = rank or 16
+                layer._fused_qkv_a_runtime = torch.nn.Linear(
+                    16, q_width + 6, bias=False, dtype=torch.bfloat16
+                )
+                layer._fused_qkv_a_runtime.register_forward_hook(keep_ref("fused"))
+                if rank:
+                    layer.q_a_layernorm.register_forward_hook(keep_ref("q_norm"))
+                    layer.q_b_proj = torch.nn.Linear(
+                        4, 16, bias=False, dtype=torch.bfloat16
+                    )
+
+                def attend(q, kv, pe, cache, layer_id, topk):
+                    if rank:
+                        self.assertIsNone(refs["q_norm"]())
+                    refs.update(q=weakref.ref(q), kv=weakref.ref(kv), pe=weakref.ref(pe))
+                    return q.new_zeros(q.shape[0], 8)
+
+                def before_output(module, inputs):
+                    for name, ref in refs.items():
+                        self.assertIsNone(ref(), name)
+
+                layer.o_proj = torch.nn.Linear(8, 16, bias=False, dtype=torch.bfloat16)
+                layer.o_proj.register_forward_pre_hook(before_output)
+                result = layer(
+                    torch.ones(2, 16, dtype=torch.bfloat16),
+                    SimpleNamespace(forward=attend),
+                )
+                self.assertEqual(tuple(result.shape), (2, 16))
 
     def _release_layer(self, path):
         path = Path(path)

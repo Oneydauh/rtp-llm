@@ -155,7 +155,10 @@ class _Float8SafeProcessGroup:
     def scatter(self, dst, scatter_list, src):
         return self._process_group.scatter(
             _transport_tensor(dst),
-            [_transport_tensor(tensor) for tensor in scatter_list],
+            # PyTorch accepts None on receivers, whereas the wheel iterates an
+            # empty list before forwarding the call to torch.distributed.
+            [_transport_tensor(tensor) for tensor in scatter_list]
+            if scatter_list is not None else [],
             self._global_rank(src),
         )
 

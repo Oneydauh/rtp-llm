@@ -29,6 +29,7 @@ class PerTensorFP8FTProjection:
     ):
         self.layer, self.checkpoint = layer, checkpoint
         self.swizzled = swizzled
+        self._source_dtypes = {}
         self.kernel_name, self.scale_name, self.projection = (
             kernel_name,
             scale_name,
@@ -57,6 +58,16 @@ class PerTensorFP8FTProjection:
     def _kernel_shape(self, peer):
         return self.checkpoint.read_rank_slice(self.kernel_name, peer)
 
+    def _dtype(self, peer):
+        if peer not in self._source_dtypes:
+            probe = self.checkpoint.read_rank_slice(
+                self.kernel_name, peer, (slice(0, 1), slice(0, 1))
+            )
+            if probe.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
+                raise TypeError("FT projection requires an E4M3 source dtype")
+            self._source_dtypes[peer] = probe.dtype
+        return self._source_dtypes[peer]
+
     def _undo_rocm_dense_layout(self, value, raw_dtype):
         from rtp_llm.models_py.quant_methods.block_fp8_ft import (
             block_ft_source_is_rocm,
@@ -67,6 +78,11 @@ class PerTensorFP8FTProjection:
             self.checkpoint.index_metadata.get("ft_export_backend"), raw_dtype, False
         ):
             return value
+        if value.dtype == torch.float8_e4m3fnuz:
+            bits = value.view(torch.uint8)
+            if bool(((bits == 128) | ((bits & 127) == 127)).any()):
+                raise ValueError("ROCm FT FNUZ weights cannot be represented as finite FN")
+            value = value.view(torch.float8_e4m3fn)
         if self.swizzled:
             from rtp_llm.models_py.quant_methods.dense_layout import decode_dense_weight
 
@@ -88,7 +104,10 @@ class PerTensorFP8FTProjection:
             or bool((value <= 0).any())
         ):
             raise ValueError("FP8 FT requires finite positive per-projection scales")
-        return value[part if value.numel() == 2 else 0].item()
+        scale = value[part if value.numel() == 2 else 0].item()
+        # FNUZ x * 2 == FN x with identical bits; undo the writer's paired
+        # weight/scale conversion before the destination runtime prepares it.
+        return scale * 0.5 if self._dtype(peer) == torch.float8_e4m3fnuz else scale
 
     def _pieces(self):
         if self.projection not in ("gate_up", "down"):
@@ -216,14 +235,6 @@ class PerChannelFP8FTProjection(PerTensorFP8FTProjection):
         if len(shape) != 2:
             raise ValueError("Per-channel FP8 FT requires flat matrix storage")
         return shape[1], shape[0]
-
-    def _dtype(self, peer):
-        value = self.checkpoint.read_rank_slice(
-            self.kernel_name, peer, (slice(0, 1), slice(0, 1))
-        )
-        if value.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
-            raise TypeError("Per-channel FP8 FT requires an FP8 source dtype")
-        return value.dtype
 
     def _read(self, name, peer):
         value = super()._read(name, peer)

@@ -1239,13 +1239,13 @@ class Fp8BlockOnlineLinearMethod(FloatingStartupLoRA, QuantizeMethodBase):
                 quant_shard, scale_shard = per_block_quant_like_legacy(
                     shard, self.BLOCK
                 )
-                quant_shard = torch.nn.functional.pad(
-                    quant_shard,
-                    (0, padded_k - logical_k),
-                )
-                quant_shards.append(quant_shard)
+                # Concatenation and zero padding move bytes, not FP8 values.
+                # Older ROCm torch builds lack the corresponding float8 ops.
+                quant_shards.append(torch.nn.functional.pad(
+                    quant_shard.view(torch.uint8), (0, padded_k - logical_k)
+                ))
                 scale_shards.append(scale_shard)
-            fp8_weight = torch.cat(quant_shards, dim=0)
+            fp8_weight = torch.cat(quant_shards, dim=0).view(torch.float8_e4m3fn)
             scale = torch.cat(scale_shards, dim=0)
             runtime_n = logical_n
             logical_output_n = logical_n
@@ -1254,9 +1254,9 @@ class Fp8BlockOnlineLinearMethod(FloatingStartupLoRA, QuantizeMethodBase):
             runtime_n = (logical_n + self.BLOCK - 1) // self.BLOCK * self.BLOCK
             if runtime_n != logical_n or padded_k != logical_k:
                 fp8_weight = torch.nn.functional.pad(
-                    fp8_weight,
+                    fp8_weight.view(torch.uint8),
                     (0, padded_k - logical_k, 0, runtime_n - logical_n),
-                )
+                ).view(torch.float8_e4m3fn)
             logical_output_n = logical_n
 
         expected_scale_shape = (

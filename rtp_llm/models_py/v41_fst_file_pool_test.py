@@ -26,6 +26,47 @@ class _Owner(RtpModule):
 
 
 class V41FilePoolTest(unittest.TestCase):
+    def test_fifo_stop_does_not_wait_forever_for_unacknowledged_batch(self):
+        class Fifo:
+            def __init__(self, queue_size=0):
+                self.consumer_processed = threading.Event()
+                self.stop_event = threading.Event()
+
+            def _load_single_batch(self):
+                raise AssertionError("should not allocate a file after stop")
+
+            def _consumer_worker(self):
+                yield from ()
+
+        with patch.object(torch.cuda, "get_allocator_backend", return_value="native"):
+            cls = v41_file_staging_loader(
+                Fifo, "deepseek_v41", torch.device("cuda:0"), cuda_backend="Cuda", use_shm=False
+            )
+        self.assertIsNot(cls, Fifo)
+        for signal in ("stop_event", "error_event"):
+            with self.subTest(signal=signal):
+                loader = cls()
+                if signal == "error_event":
+                    loader.error_event = threading.Event()
+                errors = []
+
+                def run():
+                    try:
+                        loader._load_single_batch()
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                thread = threading.Thread(target=run)
+                thread.start()
+                try:
+                    getattr(loader, signal).set()
+                    thread.join(2)
+                    self.assertFalse(thread.is_alive())
+                    self.assertFalse(errors)
+                finally:
+                    loader.consumer_processed.set()
+                    thread.join(2)
+
     def test_growing_files_use_one_file_budget_and_allow_consumer_close(self):
         # Exercise the real ReadSpec consumer while destination storage stays live.
         mib = 1 << 20
@@ -124,7 +165,7 @@ class V41FilePoolTest(unittest.TestCase):
                 pass
 
             def _consumer_worker(self):
-                pass
+                yield from ()
 
         for name, dev, backend, shm in (
             ("qwen3", "cuda:0", "Cuda", False),
@@ -172,6 +213,41 @@ class V41FilePoolTest(unittest.TestCase):
                 ),
                 Reader,
             )
+
+    def test_incompatible_allocator_contract_uses_plain_fst(self):
+        class Reader:
+            def __init__(self, queue_size=0):
+                pass
+
+            def _load_single_batch(self):
+                pass
+
+            def _consumer_worker(self):
+                yield from ()
+
+        with patch.object(Reader, "_consumer_worker", lambda self: None):
+            self.assertIs(
+                v41_file_staging_loader(
+                    Reader, "deepseek_v41", torch.device("cuda:0"),
+                    cuda_backend="Cuda", use_shm=False,
+                ),
+                Reader,
+            )
+
+        for name, unsupported in (
+            ("MemPool", lambda required_allocator: None),
+            ("use_mem_pool", lambda pool, required_device: None),
+        ):
+            with self.subTest(name=name), patch.object(
+                torch.cuda, "get_allocator_backend", return_value="native"
+            ), patch.object(torch.cuda, name, unsupported):
+                self.assertIs(
+                    v41_file_staging_loader(
+                        Reader, "deepseek_v41", torch.device("cuda:0"),
+                        cuda_backend="Cuda", use_shm=False,
+                    ),
+                    Reader,
+                )
 
     def test_real_native_fst_releases_raw_files_without_flushing_model_pool(self):
         self.assertTrue(torch.cuda.is_available())

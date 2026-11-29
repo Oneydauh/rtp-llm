@@ -352,9 +352,8 @@ def _bind_stats(experts, logical, gpu_loads, live_rows=None, *, stats_only=False
     for layer_id, module in experts.items():
         if (
             stats_only
-            and isinstance(module, BaseMoEExperts)
             and module.ep_size > 1
-            and module._parallelism_config.get_attn_tp_rank() != 0
+            and module.eplb_stats_attention_tp_rank != 0
         ):
             # The StatsOnly C++ collector sums source counters across EP.
             # Replicated attention-TP inputs must contribute once per DP group;

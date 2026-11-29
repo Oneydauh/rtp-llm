@@ -13,6 +13,22 @@ def checkpoint_rope_parameters(config: dict) -> dict:
     return value
 
 
+def checkpoint_rope_theta(config: dict, default_base: float) -> float:
+    theta = checkpoint_rope_parameters(config).get("rope_theta")
+    if theta is None:
+        theta = config.get("rope_theta")
+    if theta is None:
+        theta = default_base
+    if (
+        isinstance(theta, bool)
+        or not isinstance(theta, (int, float))
+        or not math.isfinite(theta)
+        or theta <= 0
+    ):
+        raise ValueError(f"DeepSeek rope_theta must be positive and finite, got {theta!r}")
+    return theta
+
+
 _YARN_REQUIRED_KEYS = (
     "factor",
     "original_max_position_embeddings",

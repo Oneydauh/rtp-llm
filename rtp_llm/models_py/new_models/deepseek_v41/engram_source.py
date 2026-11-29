@@ -107,7 +107,7 @@ class EngramSource:
     def _read_native(self, name, fd, address):
         from fastsafetensors import cpp
 
-        from rtp_llm.models_py.fst_range_reader import native_host_reader
+        from rtp_llm.models_py.fst_range_reader import native_host_reader, read_host_extent
 
         start, size = self.frames[name]
         if size:
@@ -115,11 +115,10 @@ class EngramSource:
             dest = cpp.gds_device_buffer(address, size, False)
             chunk = 64 * 1024 * 1024
             for off in range(0, size, chunk):
-                req = reader.submit_read(
-                    fd, dest, start + off, min(size - off, chunk), off
+                read_host_extent(
+                    reader, fd, dest, start + off, min(size - off, chunk), off,
+                    name=self.prefix + name,
                 )
-                if req < 0 or reader.wait_read(req) <= 0:
-                    raise OSError(f"Engram native FST read failed: {self.prefix}{name}")
 
     def fill_shared_table(self, mapping: mmap.mmap):
         """Fill the two validated native byte ranges in the final tmpfs mapping."""

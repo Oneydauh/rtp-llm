@@ -9,11 +9,13 @@ def cuda_file_loader(base, model_type, device, *, cuda_backend, use_shm, nogds):
     staged = v41_file_staging_loader(
         base, model_type, device, cuda_backend=cuda_backend, use_shm=use_shm
     )
-    if device.type == "cuda" and cuda_backend == "Cuda" and nogds and not use_shm:
+    if nogds and not use_shm and (
+        device.type == "cpu" or (device.type == "cuda" and cuda_backend == "Cuda")
+    ):
         from rtp_llm.models_py.v4_fst_nogds import checked_nogds_loader
 
         # The completion ABI belongs to the native reader, not the model.
-        return checked_nogds_loader(staged)
+        return checked_nogds_loader(staged, cuda_retry=device.type == "cuda")
     return staged
 
 
@@ -24,7 +26,7 @@ def v41_file_staging_loader(base, model_type, device, *, cuda_backend, use_shm):
         or cuda_backend != "Cuda"
         or use_shm
         or not callable(getattr(base, "_load_single_batch", None))
-        or not callable(getattr(base, "_consumer_worker", None))
+        or not inspect.isgeneratorfunction(getattr(base, "_consumer_worker", None))
         or not callable(getattr(torch.cuda, "MemPool", None))
         or not callable(getattr(torch.cuda, "use_mem_pool", None))
     ):
@@ -33,6 +35,11 @@ def v41_file_staging_loader(base, model_type, device, *, cuda_backend, use_shm):
     if not callable(get_backend):
         return base
     try:
+        # Some Torch builds expose the allocator names but not the context or
+        # constructor ABI used below. In that case retain the wheel's own FST
+        # allocator; do not discover the mismatch midway through reading.
+        inspect.signature(torch.cuda.MemPool).bind()
+        inspect.signature(torch.cuda.use_mem_pool).bind(object())
         if (
             get_backend() != "native"
             or "queue_size" not in inspect.signature(base.__init__).parameters
@@ -53,16 +60,25 @@ def v41_file_staging_loader(base, model_type, device, *, cuda_backend, use_shm):
             # The FIFO producer waits here before allocating the next pool.
             # Ordered producers already acquired the sole q=-1 inflight slot.
             processed = getattr(self, "consumer_processed", None)
+            failed = getattr(self, "error_event", None)
+
+            def stopped():
+                return self.stop_event.is_set() or (failed is not None and failed.is_set())
+
             if processed is not None:
-                processed.wait()
-                if self.stop_event.is_set() or self.error_event.is_set():
-                    return
+                # Old FIFO wheels may close by setting stop_event and joining
+                # the producer without notifying consumer_processed.
+                while not processed.wait(0.1):
+                    if stopped():
+                        return
+            if stopped():
+                return
             with torch.cuda.device(device):
                 # An entire checkpoint's worth of differently-sized raw files
                 # must not share a cache: a larger one cannot reuse a smaller
                 # free segment. Only the current rank's one batch stays resident.
                 self._rtp_file_pool = torch.cuda.MemPool()
-                with torch.cuda.use_mem_pool(self._rtp_file_pool, device):
+                with torch.cuda.use_mem_pool(self._rtp_file_pool):
                     return super()._load_single_batch(*args, **kwargs)
 
         def _consumer_worker(self):

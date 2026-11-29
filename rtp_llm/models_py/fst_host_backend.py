@@ -20,7 +20,8 @@ def _package_build():
         name="fast-safetensors", path=[str(package.parent)]
     )
     dist = next(iter(distributions), None)
-    local = dist.version.lower().partition("+")[2] if dist else ""
+    version = dist.version if dist else None
+    local = version.lower().partition("+")[2] if isinstance(version, str) else ""
     markers = re.split(r"[._-]", local)
     for runtime, pattern in (
         ("Ppu", r"ppu[0-9]*"),
@@ -81,6 +82,6 @@ def fst_host_backend_reason(
             and not _has_hip_copy_abi(native.__file__)
         ):
             return "cannot identify the HIP copy ABI of the installed fast-safetensors SHM reader"
-    except (ImportError, OSError, RuntimeError, ValueError, TypeError) as exc:
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
         return f"cannot use the native {backend} fast-safetensors SHM reader: {exc}"
     return None

@@ -506,6 +506,24 @@ class Dsv4FullBackboneCheckpointTest(unittest.TestCase):
                     tuple(id(p) for p in model.parameters()), parameter_ids
                 )
 
+            from rtp_llm.ops import TaskType
+            from rtp_llm.models_py.downstream_heads import handler_weight_mappings
+
+            config.task_type = TaskType.SEQ_CLASSIFICATION
+            from dataclasses import replace
+            load_config = replace(load_config, custom_weight_mappings=handler_weight_mappings(("classifier.weight",)))
+            del weights["head.weight"]
+            weights["classifier.weight"] = torch.ones(3, 128, dtype=torch.bfloat16)
+            save_file(weights, path)
+            model = owner(config, load_config)
+            loader = NewModelLoader(config, load_config, model_path=folder)
+            include = model.checkpoint_weight_name_filter()
+            resolver = loader._checkpoint_read_spec_resolver(model, include, None)
+            model.load_weights(get_all_weights([path], name_filter=include, read_spec_resolver=resolver))
+            NewModelLoader._validate_loaded_weights(model)
+            self.assertIsNone(model.v4.head)
+            torch.testing.assert_close(model.runtime_weight_view()["__custom__.classifier.weight"], weights["classifier.weight"])
+
     def test_runtime_batch_configuration_is_not_guessed(self):
         from rtp_llm.models_py.new_models.deepseek_v4.language import (
             DeepSeekV4ForCausalLM,

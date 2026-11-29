@@ -335,6 +335,12 @@ class OwnedFp8Fp4MoE(RtpModule):
     def layer_idx(self):
         return self.layer_id
 
+    @property
+    def eplb_stats_attention_tp_rank(self):
+        # V4/V4.1 validate_load_groups resolves this as attention TP, not
+        # physical TP: distinct context-parallel origins all report rank 0.
+        return self.tp_rank
+
     def bind_eplb_stats(self, log_stats, gpu_loads, live_rows=None):
         from rtp_llm.models_py.layers.eplb_stats import ExpertRouteStats
 

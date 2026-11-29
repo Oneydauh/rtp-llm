@@ -128,11 +128,21 @@ class V41ServiceOwnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(ImportError, "rtp_llm.ops.compute_ops"):
                     NewModelLoader._validate_runtime_backends(model, "cuda")
 
-    def staged(self, root, rank=0, *, engram=False, method="scratch"):
+    def staged(self, root, rank=0, *, engram=False, method="scratch", classifier=False):
         values = checkpoint()
+        config, load = config_and_load(root, rank, engram=engram, method=method)
+        if classifier:
+            from rtp_llm.ops import TaskType
+            from rtp_llm.models_py.downstream_heads import handler_weight_mappings
+
+            config.task_type = TaskType.SEQ_CLASSIFICATION
+            values.pop("head.weight")
+            values["classifier.weight"] = torch.arange(2 * 64).view(2, 64).bfloat16()
+            values["classifier.bias"] = torch.tensor([2., 3.], dtype=torch.bfloat16)
+            from dataclasses import replace
+            load = replace(load, custom_weight_mappings=handler_weight_mappings(("classifier.weight", "classifier.bias")))
         path = os.path.join(root, "model.safetensors")
         save_file(values, path)
-        config, load = config_and_load(root, rank, engram=engram, method=method)
         cls = get_model_class(config.model_type)
         model = cls(config, load)
         loader = NewModelLoader(config, load, model_path=root)
@@ -152,6 +162,47 @@ class V41ServiceOwnerTest(unittest.TestCase):
         model.load_weights(weights)
         loader._validate_loaded_weights(model)
         return model, config, loader, values
+
+    def test_classifier_is_replicated_without_a_generation_head(self):
+        from rtp_llm.models_py.checkpoint_reader_test_support import checkpoint_readers
+
+        for rank in (0, 1):
+            for method in checkpoint_readers("scratch", "fastsafetensors"):
+                with self.subTest(rank=rank, method=method), tempfile.TemporaryDirectory() as root:
+                    model, config, _, values = self.staged(root, rank, method=method, classifier=True)
+                    self.assertIsNone(model.v4.head)
+                    view = _runtime_view(model, config, "cpu").global_weights
+                    self.assertNotIn("lm_head", view)
+                    for name in ("classifier.weight", "classifier.bias"):
+                        torch.testing.assert_close(view["__custom__." + name], values[name], rtol=0, atol=0)
+
+    def test_ft_handler_uses_replicated_copy_and_rejects_undeclared_role(self):
+        from pathlib import Path
+        from rtp_llm.models_py.ft_checkpoint import CheckpointTopology, FTCheckpoint
+
+        with tempfile.TemporaryDirectory() as root:
+            model, config, loader, values = self.staged(root, classifier=True)
+            restored = type(model)(config, loader.load_config)
+            prefix = "rank_00_00_00.global.__custom__."
+            fields = {prefix + name: values[name] for name in ("classifier.weight", "classifier.bias")}
+            ft_root = Path(root) / "ft"
+            ft_root.mkdir()
+
+            def read():
+                save_file(fields, str(ft_root / "owned.safetensors"))
+                (ft_root / "model.safetensors.index.json").write_text(json.dumps({
+                    "is_ft_style_weight": True,
+                    "weight_map": dict.fromkeys(fields, "owned.safetensors"),
+                }))
+                return FTCheckpoint.open(str(ft_root), CheckpointTopology())
+
+            restored.load_ft_checkpoint(read())
+            expected = model.handler_heads.exports()
+            for role, value in restored.handler_heads.exports().items():
+                torch.testing.assert_close(value, expected[role], rtol=0, atol=0)
+            fields[prefix + "unknown"] = torch.ones(1)
+            with self.assertRaisesRegex(ValueError, "Unexpected V4 FT global"):
+                type(model)(config, loader.load_config).load_ft_checkpoint(read())
 
     def test_real_target_config_runtime_classes_and_checkpoint(self):
         from rtp_llm.models_py.modules.dsv41.fp8.attention_v41 import AttentionV41FP8

@@ -39,6 +39,34 @@ class FTExportIndexTest(unittest.TestCase):
                     generate_ft_index(tmp, {})
                 self.assertFalse((Path(tmp) / "model.safetensors.index.json").exists())
 
+    def test_index_records_actual_writer_layout_not_process_environment(self):
+        for backend, swizzle in (("cuda", "0"), ("rocm", "0"), ("rocm", "1")):
+            with self.subTest(backend=backend, swizzle=swizzle), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                save_file(
+                    {"rank_00_00_00.global.embedding": torch.ones(2, 4)},
+                    str(root / "part.safetensors"),
+                    metadata={"ft_export_backend": backend, "ft_swizzle_a": swizzle},
+                )
+                generate_ft_index(tmp, {"USE_SWIZZLEA": swizzle != "1"})
+                idx = json.loads((root / "model.safetensors.index.json").read_text())
+                self.assertEqual(idx["ft_export_backend"], backend)
+                self.assertEqual(idx["__env__params__"].get("USE_SWIZZLEA", False), swizzle == "1")
+
+    def test_mixed_or_partial_writer_layout_cannot_publish_index(self):
+        rocm = {"ft_export_backend": "rocm", "ft_swizzle_a": "1"}
+        for other in ({}, {**rocm, "ft_swizzle_a": "0"}, {"ft_export_backend": "cuda"}):
+            with self.subTest(other=other), tempfile.TemporaryDirectory() as tmp:
+                for rank, layout in enumerate((rocm, other)):
+                    save_file(
+                        {f"rank_0{rank}_00_00.global.embedding": torch.ones(1)},
+                        str(Path(tmp) / f"part-{rank}.safetensors"),
+                        metadata=layout,
+                    )
+                with self.assertRaisesRegex(ValueError, "producer layout"):
+                    generate_ft_index(tmp, {})
+                self.assertFalse((Path(tmp) / "model.safetensors.index.json").exists())
+
     def test_rank_coordinates_and_quantized_bytes_are_preserved(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp)

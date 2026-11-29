@@ -6,6 +6,7 @@ from rtp_llm.models_py.model_desc.deepseek_v4_ppu.model import PpuDeepSeekV4Mode
 from rtp_llm.models_py.module_base import RtpModule
 
 from .language import OwnedV4ModelMixin
+from .handler_owner import V4TargetHandlerOwner
 from .ppu_backbone import PpuOwnedV4Transformer
 
 
@@ -29,5 +30,5 @@ class PpuOwnedV4Mixin(OwnedV4ModelMixin):
         self.v4.bind_runtime()
 
 
-class PpuDeepSeekV4ForCausalLM(PpuOwnedV4Mixin, PpuDeepSeekV4Model, RtpModule):
+class PpuDeepSeekV4ForCausalLM(V4TargetHandlerOwner, PpuOwnedV4Mixin, PpuDeepSeekV4Model, RtpModule):
     """Direct Flash target parameters with the native M890P serving runtime."""

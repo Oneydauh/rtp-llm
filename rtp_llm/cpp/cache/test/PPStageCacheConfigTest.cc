@@ -168,6 +168,15 @@ TEST(PPStageCacheConfigTest, StagePartitionPreservesCacheReplayAndHashPolicy) {
     }
 }
 
+TEST(PPStageCacheConfigTest, QwenDynamicNtkSharesOnlyBelowItsTrainingLength) {
+    auto model                            = makeSingleModelConfig(8);
+    model.attn_config.rope_config.style   = RopeStyle::QwenDynamicNTK;
+    model.attn_config.rope_config.max_pos = 256;
+    const auto config = CacheConfigCreator::createConfig(model, makePpConfig(8, 2, 0), KVCacheConfig{});
+    EXPECT_TRUE(config.hasLengthIndependentRope(256));
+    EXPECT_FALSE(config.hasLengthIndependentRope(257));
+}
+
 TEST(PPStageCacheConfigTest, WarmupUsesStageLocalTopologyAndSmallFinalizedPools) {
     const auto    model = makeHybridModelConfig(8);
     KVCacheConfig kv_cache_config;

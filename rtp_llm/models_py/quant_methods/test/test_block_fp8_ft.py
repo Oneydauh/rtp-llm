@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from safetensors.torch import save_file
@@ -59,6 +60,34 @@ def source_snapshot(w, s, packed):
 
 
 class BlockFTTest(unittest.TestCase):
+    def test_complete_hf_update_does_not_reuse_packed_ft_scale_provenance(self):
+        from rtp_llm.config.quant_config import Fp8BlockWiseQuantConfig
+        from rtp_llm.models_py.layers.linear import ColumnParallelLinear
+        from rtp_llm.models_py.quant_methods import fp8
+        from rtp_llm.models_py.quant_methods.base import QuantizationConfig
+
+        leaf = ColumnParallelLinear(
+            128, 128, quant_config=QuantizationConfig(
+                "fp8_block", Fp8BlockWiseQuantConfig(is_quanted=True)
+            )
+        )
+        codes = torch.ones(128, 128).to(torch.float8_e4m3fn)
+        requant = mock.Mock(side_effect=lambda weight, scale: (weight, scale))
+        with mock.patch.object(fp8, "_select_fp8_runtime_backend", return_value=fp8._CUDA_DEEP_GEMM), \
+             mock.patch.object(fp8, "is_deep_gemm_e8m0_used", return_value=True), \
+             mock.patch.object(fp8, "_resolve_requant_weight_ue8m0", return_value=requant):
+            leaf.load_weights({"weight": codes, "weight_scale_inv": torch.ones(1, 1)})
+            leaf.process_weights_after_loading()
+            leaf._packed_block_fp8_ft = {"weight_scale_inv"}
+            requant.reset_mock()
+            scale = torch.tensor([[1.5]])
+            updates = leaf.prepare_weight_updates({"weight": codes, "weight_scale_inv": scale})
+        requant.assert_called_once()
+        torch.testing.assert_close(requant.call_args.args[1], scale)
+        torch.testing.assert_close(next(u.source for u in updates if u.name == "weight_scale"), scale)
+        self.assertEqual(leaf._packed_block_fp8_ft, {"weight_scale_inv"})
+        torch.testing.assert_close(leaf.weight_scale, torch.ones(1, 1))
+
     def test_lora_updates_only_affected_calibration_tiles_including_partial_tail(self):
         from rtp_llm.models_py.runtime_weight_update import LoRAUpdate
 

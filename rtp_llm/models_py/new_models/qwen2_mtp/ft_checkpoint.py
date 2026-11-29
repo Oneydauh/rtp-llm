@@ -3,21 +3,31 @@
 import torch
 
 from rtp_llm.models_py.ft_checkpoint import RuntimeTensorBinding, ft_layer_bindings
-from rtp_llm.models_py.new_models.qwen2.ft_checkpoint import load_gqa_ffn_ft_checkpoint
+from rtp_llm.models_py.new_models.qwen2.ft_checkpoint import (
+    load_gqa_ffn_ft_checkpoint,
+    uses_swizzled_dense_ft,
+)
+
+
+def _fusion_projection(value, h, dtype, swizzled):
+    if value.shape not in ((h, 2 * h), (2 * h, h)) or value.dtype != dtype:
+        raise ValueError("Invalid Qwen2 MTP FT fusion projection")
+    if swizzled:
+        from rtp_llm.models_py.quant_methods.dense_layout import decode_dense_weight
+
+        # The ROCm writer packs the transpose of the checkpoint tensor, not
+        # the transpose of the normalized runtime [out, in] projection.
+        value = decode_dense_weight(value.T).T
+    return value if value.shape == (h, 2 * h) else value.T
 
 
 def load_mtp_ft_checkpoint(model, checkpoint):
     h = model.mtp_block.e_norm.weight.numel()
     dtype = model.mtp_block.e_norm.weight.dtype
+    swizzled = uses_swizzled_dense_ft(checkpoint)
 
     def eh_kernel(value):
-        # The historical writer retained the source orientation. Accept both
-        # supported HF layouts, returning the actual linear's [out, in] shape.
-        if value.shape == (2 * h, h):
-            value = value.T
-        if value.shape != (h, 2 * h) or value.dtype != dtype:
-            raise ValueError("Invalid Qwen2 MTP FT fusion projection")
-        return value
+        return _fusion_projection(value, h, dtype, swizzled)
 
     def norm(value):
         if value.shape != (h,) or value.dtype != dtype:

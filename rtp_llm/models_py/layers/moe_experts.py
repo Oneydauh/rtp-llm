@@ -20,6 +20,7 @@ import torch.nn as nn
 from rtp_llm.models_py.expert_placement import (
     ExpertPlacement,
     expert_placement_for_layer,
+    validate_stacked_weight_axes,
 )
 from rtp_llm.models_py.module_base import RtpModule, copy_weight_
 from rtp_llm.models_py.quant_methods.base import QuantizationConfig
@@ -505,7 +506,10 @@ class BaseMoEExperts(RtpModule):
                         )
                     if getattr(
                         self.quant_method, "uses_packed_weights", False
-                    ) or getattr(self.quant_method, "owns_expert_dispatch", False):
+                    ) or (
+                        getattr(self.quant_method, "owns_expert_dispatch", False)
+                        and tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+                    ):
                         self._load_stacked_expert_weights(base, parameter_name, tensor)
                     else:
                         self._load_stacked_experts(base, tensor)
@@ -547,12 +551,11 @@ class BaseMoEExperts(RtpModule):
 
             for local_expert_id in local_expert_ids:
                 self._load_per_expert_tensor(
-                    name, tensor, local_expert_id, proj, param_name
+                    tensor, local_expert_id, proj, param_name
                 )
 
     def _load_per_expert_tensor(
         self,
-        name: str,
         tensor: torch.Tensor,
         local_expert_id: int,
         proj: str,
@@ -566,6 +569,17 @@ class BaseMoEExperts(RtpModule):
             )
             for projection in projections:
                 self._ensure_projection_not_loaded(local_expert_id, projection)
+
+        if param_name == "weight" and tensor.dtype in (
+            torch.bfloat16, torch.float16, torch.float32
+        ):
+            h, m = self.hidden_size, self.moe_inter
+            if proj == "gate_up_proj":
+                validate_stacked_weight_axes(proj, tensor.shape, h, m)
+                if tensor.shape == (h, 2 * m):
+                    tensor = tensor.t()
+            elif proj == "down_proj" and h != m and tensor.shape == (m, h):
+                tensor = tensor.t()
 
         if self.quant_method.dispatch_weight(
             self, local_expert_id, proj, param_name, tensor
@@ -635,73 +649,13 @@ class BaseMoEExperts(RtpModule):
             self._record_projection_loaded(local_id, "down_proj")
 
     def _load_stacked_experts(self, base: str, tensor: torch.Tensor):
-        """Load a stacked fused-experts tensor (one 3D tensor for all experts).
-
-        Supported layouts are ``gate_up_proj`` in either ``[E,H,2M]`` or
-        ``[E,2M,H]`` form and ``down_proj`` in either ``[E,M,H]`` or
-        ``[E,H,M]`` form. The copy helpers apply TP slicing after EP selection.
-        """
-        E = tensor.shape[0]
-        if E != self.num_experts:
-            raise ValueError(
-                f"stacked {base} contains {E} experts; expected {self.num_experts}"
-            )
-        if base == "gate_up_proj":
-            M = self.moe_inter
-            if self.hidden_size == 2 * M:
-                raise ValueError(
-                    "stacked gate_up_proj layout is ambiguous because hidden_size "
-                    "equals 2 * moe_intermediate_size; use per-expert projection "
-                    "names instead"
-                )
-            for local_id, g in enumerate(
-                self._expert_placement.local_physical_to_logical
-            ):
-                self._ensure_projection_not_loaded(local_id, "gate_proj")
-                self._ensure_projection_not_loaded(local_id, "up_proj")
-                e = tensor[g]  # [H, 2M]
-                if e.shape == (self.hidden_size, 2 * M):
-                    # Qwen3-VL-MoE layout: [H, 2M] = [gate | up].
-                    gate_e = e[:, :M].t().contiguous()  # [M, H]
-                    up_e = e[:, M:].t().contiguous()  # [M, H]
-                elif e.shape == (2 * M, self.hidden_size):
-                    # Qwen3.5 BF16 layout: [2M, H] = [gate | up].
-                    gate_e = e[:M, :].contiguous()
-                    up_e = e[M:, :].contiguous()
-                else:
-                    raise ValueError(
-                        f"stacked gate_up_proj expert {g} shape {tuple(e.shape)} "
-                        f"does not match [H,2M]=({self.hidden_size},{2 * M}) "
-                        f"or [2M,H]=({2 * M},{self.hidden_size})"
-                    )
-                self._copy_gate_or_up(local_id, gate_e, gate=True)
-                self._copy_gate_or_up(local_id, up_e, gate=False)
-                self._record_projection_loaded(local_id, "gate_proj")
-                self._record_projection_loaded(local_id, "up_proj")
-        else:  # down_proj
-            if self.hidden_size == self.moe_inter:
-                raise ValueError(
-                    "stacked down_proj layout is ambiguous because hidden_size "
-                    "equals moe_intermediate_size; use per-expert projection "
-                    "names instead"
-                )
-            for local_id, g in enumerate(
-                self._expert_placement.local_physical_to_logical
-            ):
-                self._ensure_projection_not_loaded(local_id, "down_proj")
-                e = tensor[g]
-                if e.shape == (self.moe_inter, self.hidden_size):
-                    d = e.t().contiguous()  # [M, H] -> [H, M]
-                elif e.shape == (self.hidden_size, self.moe_inter):
-                    d = e.contiguous()
-                else:
-                    raise ValueError(
-                        f"stacked down_proj expert {g} shape {tuple(e.shape)} "
-                        f"does not match [M,H]=({self.moe_inter},{self.hidden_size}) "
-                        f"or [H,M]=({self.hidden_size},{self.moe_inter})"
-                    )
-                self._copy_down(local_id, d)
-                self._record_projection_loaded(local_id, "down_proj")
+        validate_stacked_weight_axes(
+            base, tensor.shape[1:], self.hidden_size, self.moe_inter
+        )
+        for local_id, logical_id in enumerate(
+            self._expert_placement.local_physical_to_logical
+        ):
+            self._load_per_expert_tensor(tensor[logical_id], local_id, base, "weight")
 
     def _split_gate_up_rows(
         self, param_name: str, tensor: torch.Tensor
@@ -1232,6 +1186,10 @@ class BaseMoEExperts(RtpModule):
                     f"{tuple(target.shape)} {target.dtype}, got "
                     f"{tuple(source.shape)} {source.dtype}"
                 )
+
+    @property
+    def eplb_stats_attention_tp_rank(self):
+        return self._parallelism_config.get_attn_tp_rank()
 
     def bind_eplb_stats(self, log_stats, gpu_loads, live_rows=None) -> None:
         from rtp_llm.models_py.layers.eplb_stats import ExpertRouteStats

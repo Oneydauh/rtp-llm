@@ -85,7 +85,7 @@ def _hc_value(tensor, field):
     return tensor
 
 
-def _source_values(model, checkpoint):
+def _source_values(model, checkpoint, consumed=()):
     cfg = model.config
     role = cfg.model_type
     draft = role.endswith(("_mtp", "_dspark"))
@@ -126,6 +126,8 @@ def _source_values(model, checkpoint):
                 final + f"markov_head.{field}.weight"
             )
     for source in checkpoint.entries:
+        if source in consumed:
+            continue
         if source.startswith("global."):
             field = source[7:]
             if field == "final_layernorm.beta":
@@ -142,7 +144,7 @@ def _source_values(model, checkpoint):
             key = globals_[field]
             if (
                 (key == "embed.weight" and "v4.embed.weight" in loans)
-                or (key == "head.weight" and "v4.head.weight" in loans)
+                or (key == "head.weight" and (model.v4.head is None or "v4.head.weight" in loans))
                 or not include(key)
             ):
                 continue
@@ -216,7 +218,7 @@ def _source_values(model, checkpoint):
             yield key, _hc_value(checkpoint.read(source), field)
 
 
-def load_v4_ft_checkpoint(model, checkpoint):
+def load_v4_ft_checkpoint(model, checkpoint, *, consumed=(), load_backbone=None):
     # FT usually serializes the head even when it was derived from embedding.
     # Keep the serialized bytes; recover who may write them from export metadata.
     serialized_tied_head = (
@@ -224,7 +226,7 @@ def load_v4_ft_checkpoint(model, checkpoint):
         and "global.lm_head" in checkpoint.entries
     )
     source = ft_lm_head_source(checkpoint) if serialized_tied_head else None
-    model.load_weights(_source_values(model, checkpoint))
+    (load_backbone or model.load_weights)(_source_values(model, checkpoint, consumed))
     if serialized_tied_head:
         model._ft_unknown_tied_vocab = source is None
         if source == "embedding":

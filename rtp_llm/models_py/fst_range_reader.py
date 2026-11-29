@@ -7,8 +7,10 @@ No process group is constructed or used. GPU postprocessing remains owned by
 the temporary expert module, not by FST's background I/O threads.
 """
 
+import json
 import logging
 import math
+import os
 from typing import Iterator, Tuple
 
 import torch
@@ -38,6 +40,31 @@ def validate_fst_full_tensor_fallback(files, resolver, name_filter=None):
                     )
 
 
+def _range_metadata(stream, path, metadata_cls, framework):
+    """Teach older wheels the one-byte FNUZ tag without changing payload I/O."""
+    try:
+        return metadata_cls.from_fd(stream.fileno(), path, framework), {}
+    except ValueError as exc:
+        if exc.args != ("'F8_E4M3FNUZ' is not a valid DType",):
+            raise
+
+    # The native enum is older than safetensors. Validate the same byte ranges
+    # as U8; reinterpret only the corresponding output bytes as E4M3FNUZ.
+    stream.seek(0)
+    size = os.fstat(stream.fileno()).st_size
+    header_size = int.from_bytes(stream.read(8), "little")
+    if not 0 < header_size <= min(100_000_000, size - 8):
+        raise ValueError("Invalid FST header length")
+    header = json.loads(stream.read(header_size))
+    overrides = {}
+    for key, entry in header.items():
+        if key != "__metadata__" and entry["dtype"] == "F8_E4M3FNUZ":
+            overrides[key] = torch.float8_e4m3fnuz
+            entry["dtype"] = "U8"
+    metadata = metadata_cls(json.dumps(header), header_size + 8, size, framework)
+    return metadata, overrides
+
+
 def build_segmented_fst_reader(files):
     """Create a lazy key-to-file range reader for the parallel FST consumer.
 
@@ -59,8 +86,8 @@ def build_segmented_fst_reader(files):
             framework = TorchOp()
             for path in files:
                 with open(path, "rb", buffering=0) as stream:
-                    metadata = SafeTensorsMetadata.from_fd(
-                        stream.fileno(), path, framework
+                    metadata, _ = _range_metadata(
+                        stream, path, SafeTensorsMetadata, framework
                     )
                     for key in metadata.tensors:
                         if key in index:
@@ -165,6 +192,16 @@ def native_host_reader(cpp):
         return cpp.nogds_file_reader(False, 1024, 1, False)
 
 
+def read_host_extent(reader, fd, buffer, offset, size, destination, *, name):
+    """Join a native host read; the ali ABI returns the destination, not a count."""
+    request = reader.submit_read(fd, buffer, offset, size, destination)
+    if request < 0:
+        raise OSError(f"FST range submission failed for {name!r}")
+    expected = buffer.get_base_address() + destination
+    if reader.wait_read(request) != expected or not expected:
+        raise OSError(f"FST range read failed for {name!r} at file offset {offset}")
+
+
 def iter_fst_range_tensors(
     files, *, name_filter=None, slice_expander=None, read_spec_resolver=None, catalog=None
 ):
@@ -175,7 +212,7 @@ def iter_fst_range_tensors(
     reader = native_host_reader(cpp)
     framework = TorchOp()
 
-    def read(fd, metadata, frame, spec):
+    def read(fd, metadata, frame, spec, overrides):
         shape = tuple(frame.shape)
         if spec.source_shape != shape:
             raise ValueError(f"ReadSpec shape mismatch for {spec.source_name!r}")
@@ -206,7 +243,7 @@ def iter_fst_range_tensors(
             axes, output_shape = _selection(shape, spec.slices)
             spans = _element_spans(shape, axes)
         tensor = torch.empty(
-            output_shape, dtype=dtype_convert[frame.dtype], device="cpu"
+            output_shape, dtype=overrides.get(spec.source_name, dtype_convert[frame.dtype]), device="cpu"
         )
         length = tensor.numel() * tensor.element_size()
         if length:
@@ -216,15 +253,9 @@ def iter_fst_range_tensors(
                 count *= tensor.element_size()
                 source = metadata.header_length + frame.data_offsets[0]
                 source += offset * tensor.element_size()
-                request = reader.submit_read(fd, buffer, source, count, destination)
-                if request < 0:
-                    raise OSError(
-                        f"FST range submission failed for {spec.source_name!r}"
-                    )
-                # Native wait_read returns the destination pointer, NOT byte
-                # count. A null pointer (0) means failure in 0.1.19rc5+ali.
-                if reader.wait_read(request) <= 0:
-                    raise OSError(f"FST range read failed for {spec.source_name!r}")
+                read_host_extent(
+                    reader, fd, buffer, source, count, destination, name=spec.source_name
+                )
                 destination += count
             if destination != length:
                 raise RuntimeError("FST range plan did not fill destination tensor")
@@ -232,7 +263,7 @@ def iter_fst_range_tensors(
 
     for path in files:
         with open(path, "rb", buffering=0) as stream:
-            metadata = SafeTensorsMetadata.from_fd(stream.fileno(), path, framework)
+            metadata, overrides = _range_metadata(stream, path, SafeTensorsMetadata, framework)
             allowed = catalog.shard_keys(path, metadata.tensors) if catalog is not None else None
             for name, frame in metadata.tensors.items():
                 if allowed is not None and name not in allowed:
@@ -256,7 +287,7 @@ def iter_fst_range_tensors(
                         )
                         # Match stacked checkpoint expansion: the expert module
                         # still applies its projection's TP layout to this row.
-                        yield output_name, read(stream.fileno(), metadata, frame, spec)
+                        yield output_name, read(stream.fileno(), metadata, frame, spec, overrides)
                     continue
                 spec = (
                     read_spec_resolver(name, shape)
@@ -266,5 +297,5 @@ def iter_fst_range_tensors(
                 if spec.source_name != name:
                     raise ValueError(f"ReadSpec source mismatch for {name!r}")
                 if spec.load:
-                    tensor = read(stream.fileno(), metadata, frame, spec)
+                    tensor = read(stream.fileno(), metadata, frame, spec, overrides)
                     yield spec.output_name, spec.wrap_sharded_tensor(tensor)

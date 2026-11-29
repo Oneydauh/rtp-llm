@@ -56,6 +56,28 @@ class QwenServiceVisionOwner(RtpModule):
                     raise ValueError(f"ambiguous visual checkpoint key: {key}")
                 seen.add(name)
                 tensor, _ = unwrap_checkpoint_tensor(value)
+                if name == "rotary_pos_emb.inv_freq":
+                    rotary = getattr(self.visual, "rotary_pos_emb", None)
+                    if isinstance(rotary, torch.nn.Module) and (
+                        "inv_freq" in rotary._non_persistent_buffers_set
+                    ):
+                        # Some exporters serialize this derived constant. Keep
+                        # the device-native frequencies, but don't silently
+                        # discard a checkpoint specifying different RoPE.
+                        expected = rotary.inv_freq
+                        if (
+                            tensor.shape != expected.shape
+                            or tensor.dtype not in (
+                                torch.float16, torch.bfloat16, torch.float32, torch.float64
+                            )
+                            or not torch.allclose(
+                                tensor.float(), expected.to(device=tensor.device, dtype=torch.float32),
+                                rtol=max(torch.finfo(tensor.dtype).eps, torch.finfo(expected.dtype).eps),
+                                atol=0,
+                            )
+                        ):
+                            raise ValueError(f"Inconsistent derived visual rotary frequencies: {key}")
+                        continue
                 # MultimodalMixinLoader stages floating weights through fp16.
                 if tensor.is_floating_point():
                     tensor = tensor.to(torch.float16)

@@ -26,7 +26,11 @@ class DraftFTDescriptor:
     moe_pure_tp_preshard: bool = False
 
     def _init_custom_module(self):
-        return None
+        from rtp_llm.models.downstream_modules.utils import create_custom_module
+
+        # The target owns the tokenizer; bare draft checkpoints need not
+        # contain one. Generation providers can still declare learned fields.
+        return create_custom_module(self.model_config, tokenizer=None)
 
 
 def create_ft_export_job(model):

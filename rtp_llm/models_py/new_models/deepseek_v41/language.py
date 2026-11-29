@@ -9,6 +9,7 @@ from rtp_llm.models_py.model_desc.deepseek_v41_model import (
     _V41ImageEmbedding,
 )
 from rtp_llm.models_py.module_base import RtpModule
+from rtp_llm.models_py.new_models.deepseek_v4.handler_owner import V4TargetHandlerOwner
 from rtp_llm.models_py.new_models.deepseek_v41.owner import OwnedV41Mixin
 
 
@@ -21,7 +22,7 @@ class _OwnedImageEmbedding(_V41ImageEmbedding):
         object.__setattr__(self, "owner", owner)
 
 
-class DeepSeekV41ForCausalLM(OwnedV41Mixin, DeepSeekV41Model, RtpModule):
+class DeepSeekV41ForCausalLM(V4TargetHandlerOwner, OwnedV41Mixin, DeepSeekV41Model, RtpModule):
     def _load_owned_extra_weights(self):
         from rtp_llm.models_py.modules.dsv41.engram import EngramLayout, NgramHashState
         from rtp_llm.models_py.new_models.deepseek_v41.engram import OwnedEngram

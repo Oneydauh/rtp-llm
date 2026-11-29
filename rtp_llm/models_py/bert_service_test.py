@@ -252,6 +252,12 @@ class BertServiceTest(unittest.TestCase):
                         owner = loader.load()
                         manager = NewLoaderWeightManager(owner, loader)
                         exports = owner.runtime_weight_view()
+                        other_layer = 1 - stage
+                        manager.update_tensors({
+                            f"{kind}.encoder.layer.{other_layer}.attention.self.query.weight":
+                                tensors[f"encoder.layer.{other_layer}.attention.self.query.weight"]
+                        })
+                        self.assertEqual(manager.version, 0)
                         manager.update_tensors(updates)
                         self.assertEqual(manager.version, int(stage == 0))
                         if stage:

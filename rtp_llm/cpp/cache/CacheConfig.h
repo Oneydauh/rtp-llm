@@ -46,8 +46,12 @@ public:
     // cannot be shared across requests using a token-only block identity.
     int length_independent_rope_limit = 0;
 
-    bool hasLengthIndependentRope(size_t seq_length) const {
-        return length_independent_rope_limit <= 0 || seq_length <= static_cast<size_t>(length_independent_rope_limit);
+    bool hasLengthIndependentRope(size_t seq_length, size_t lookahead = 0) const {
+        if (length_independent_rope_limit <= 0) {
+            return true;
+        }
+        const size_t limit = static_cast<size_t>(length_independent_rope_limit);
+        return seq_length <= limit && lookahead <= limit - seq_length;
     }
 
     int maxPrefixReuseTokens(int prompt_tokens) const {

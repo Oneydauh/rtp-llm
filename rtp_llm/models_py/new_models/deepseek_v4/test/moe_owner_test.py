@@ -79,6 +79,30 @@ def _weights(shared=True, shared_block=128, hash_gate=False):
 
 
 class Fp8Fp4OwnerTest(unittest.TestCase):
+    def test_stats_only_counts_one_copy_per_attention_tp_group(self):
+        from rtp_llm.models_py.eplb_controller import _bind_stats
+        from rtp_llm.models_py.new_models.deepseek_v41.moe import OwnedV41MoE
+
+        for owner in (OwnedFp8Fp4MoE, OwnedV41MoE):
+            for attn_tp in (1, 2):
+                with self.subTest(owner=owner.__name__, attn_tp=attn_tp):
+                    logical = torch.zeros(1, 4, dtype=torch.int32)
+                    loads = torch.zeros(1, 4, dtype=torch.int32)
+                    # Distinct DP/CP sources each route one token; attention
+                    # TP siblings see exactly the same input and expert IDs.
+                    for rank in range(4):
+                        layer = owner(
+                            0, 128, 128, 4, 2, 0, tp_size=attn_tp,
+                            tp_rank=rank % attn_tp, ep_size=4, ep_rank=rank,
+                        )
+                        _bind_stats({0: layer}, logical, loads, stats_only=True)
+                        if layer._eplb_stats is not None:
+                            ids = torch.tensor([[0, 2]])
+                            layer._eplb_stats.record(ids, ids, 4)
+                    expected = [[4 // attn_tp, 0, 4 // attn_tp, 0]]
+                    self.assertEqual(logical.tolist(), expected)
+                    self.assertEqual(loads.tolist(), expected)
+
     def test_stats_follow_actual_v4_and_v41_routes_across_chunks(self):
         from rtp_llm.models_py.eplb_controller import create_stage_expert_balancer
         from rtp_llm.models_py.modules.factory.fused_moe.utils.fp8_fp4.chunked_layer import (

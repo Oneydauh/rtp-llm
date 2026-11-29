@@ -827,6 +827,7 @@ class DeepSeekV32MlaAttention(RtpModule):
             # split: q_a, then kv_a+rope
             compressed_kv = kv_a[..., : self.kv_lora_rank]
             k_pe = kv_a[..., self.kv_lora_rank :]
+            del kv_a
             # q_a layernorm
             if self.q_a_layernorm is None or self.q_b_proj is None:
                 raise RuntimeError("incomplete MLA Q-LoRA modules")
@@ -843,6 +844,7 @@ class DeepSeekV32MlaAttention(RtpModule):
             compressed_kv = kv_output[..., : self.kv_lora_rank]
             k_pe = kv_output[..., self.kv_lora_rank :]
             q = q_output
+            del q_output, kv_output
 
         q_view = q.reshape(-1, self.num_heads, self.q_head_dim)
 
@@ -865,9 +867,12 @@ class DeepSeekV32MlaAttention(RtpModule):
             hidden_states, q_c, q_view, indexer_cache, indexer_impl, previous_topk,
             force_reuse_topk_indices,
         )
+        # Only the indexer consumes the normalized low-rank query.
+        del q_c
         attn_output = default_impl.forward(
             q_view, compressed_kv, k_pe, default_cache, self.layer_idx, topk_indices
         )
+        del q_view, q, compressed_kv, k_pe, fused_qkv_a
 
         if attn_output is not None and attn_output.numel() != 0:
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()

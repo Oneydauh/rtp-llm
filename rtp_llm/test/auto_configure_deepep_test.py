@@ -7,6 +7,7 @@ from rtp_llm.config.py_config_modules import DeepEPConfig
 from rtp_llm.config.server_config_setup import (
     auto_configure_deepep,
     finalize_rank_local_deepep_internode,
+    finalize_auto_weight_only_deepep,
 )
 from rtp_llm.ops import CPRotateMethod, MoeConfig, ParallelismConfig, RoleType
 
@@ -60,6 +61,7 @@ class AutoConfigureDeepepTest(TestCase):
 
         # Verify: All DeepEP settings should be 0
         self._assert_deepep_config(moe=False, low_latency=False, internode=False)
+
         # test set use_all_gather = False cause use_deepep_moe = True
         self.moe_config.use_all_gather = False
         self.moe_config.use_deepep_moe = False
@@ -75,6 +77,35 @@ class AutoConfigureDeepepTest(TestCase):
 
         # Verify: use_deepep_moe should be True
         self._assert_deepep_config(moe=True, low_latency=False, internode=False)
+
+    def test_weight_only_decode_refines_only_auto_low_latency(self):
+        self._setup_parallel_info(
+            world_size=8, tp_size=1, ep_size=8, local_world_size=8
+        )
+        self.parallel_config.dp_size = 8
+        self.moe_config.moe_strategy = "auto"
+        for method in ("awq", "gptq", "INT8", "W8A8_INT8_PER_CHANNEL_COMPRESSED"):
+            model = SimpleNamespace(
+                expert_num=8, quant_config=SimpleNamespace(get_method=lambda: method)
+            )
+            for explicit in (None, True):
+                with self.subTest(method=method, explicit=explicit):
+                    self.deep_ep_config.use_deepep_low_latency = explicit
+                    self.deep_ep_config.use_deepep_moe = True if explicit else None
+                    self.moe_config.use_all_gather = False
+                    auto_configure_deepep(
+                        self.moe_config, self.deep_ep_config,
+                        self.parallel_config, RoleType.DECODE,
+                    )
+                    self.assertTrue(self.moe_config.use_deepep_low_latency)
+                    finalize_auto_weight_only_deepep(
+                        self.moe_config, self.deep_ep_config, model
+                    )
+                    self.assertTrue(self.moe_config.use_deepep_moe)
+                    self.assertEqual(
+                        self.moe_config.use_deepep_low_latency,
+                        bool(explicit) or method.startswith("W8A8_"),
+                    )
 
     def test_inference_single_gpu(self):
         """Test: Non-PD separation + Inference node + Single GPU (1TP): 0, 0, 0"""

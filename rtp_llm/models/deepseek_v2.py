@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, List, Optional
 import torch
 
 from rtp_llm.config.deepseek_yarn import (
-    checkpoint_rope_parameters,
+    checkpoint_rope_theta,
     resolve_yarn_parameters,
 )
 from rtp_llm.config.model_config import ModelConfig
@@ -57,8 +57,7 @@ from rtp_llm.utils.model_weight import (
 def configure_mla_rope(config: ModelConfig, fields: dict, *, default_base: int) -> None:
     """Keep native attention scaling and the explicit MLA RoPE cache in sync."""
     rope = config.attn_config.rope_config
-    modern = checkpoint_rope_parameters(fields)
-    rope.base = int(modern.get("rope_theta", fields.get("rope_theta", default_base)))
+    rope.base = int(checkpoint_rope_theta(fields, default_base))
     yarn = resolve_yarn_parameters(fields)
     if yarn is None:
         return

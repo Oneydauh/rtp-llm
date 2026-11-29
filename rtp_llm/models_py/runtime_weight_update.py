@@ -93,6 +93,8 @@ class RuntimeLoRAManager:
         if not all(callable(fn) for fn in self._delta_transforms.values()):
             raise TypeError("LoRA layout transforms must be callable")
         self._weights: Dict[str, torch.Tensor] = {}
+        self._canonical_name: Dict[str, str] = {}
+        owners = {}
         self._base: Dict[str, torch.Tensor] = {}
         self._signatures: Dict[str, tuple] = {}
         for name, tensor in runtime_weights.items():
@@ -105,6 +107,7 @@ class RuntimeLoRAManager:
             if tensor.layout != torch.strided:
                 raise ValueError(f"Runtime weight {name!r} must use strided layout")
             self._weights[name] = tensor
+            self._canonical_name[name] = owners.setdefault(id(tensor), name)
             self._signatures[name] = _signature(tensor)
         self._adapters: Dict[str, Dict[str, LoRAUpdate]] = {}
         self._active: list[str] = []
@@ -227,17 +230,23 @@ class RuntimeLoRAManager:
             self._validate_storage()
             if name not in self._weights:
                 raise KeyError(f"Unknown runtime weight {name!r}")
+            name = self._canonical_name[name]
             source = self._base[name] if name in self._base else self._weights[name]
             return source.detach().to(device="cpu", copy=True)
 
     def _deltas(self, names: Sequence[str]) -> Dict[str, torch.Tensor]:
         deltas: Dict[str, torch.Tensor] = {}
+        addressed = {}
         for name in names:
             for target, update in self._adapters[name].items():
                 # Round the completed FP32 product, not its input factors.
                 value = self._encode_delta(
                     target, update.delta().to(self._weights[target].dtype)
                 )
+                owner = self._canonical_name[target]
+                if addressed.setdefault(owner, target) != target:
+                    raise ValueError(f"Conflicting LoRA targets for shared parameter {owner!r}")
+                target = owner
                 deltas[target] = deltas[target] + value if target in deltas else value
         return deltas
 
@@ -316,6 +325,9 @@ class RuntimeLoRAManager:
                     )
                 if source.shape != target.shape or source.dtype != target.dtype:
                     raise ValueError(f"Base update shape/dtype mismatch for {name!r}")
+                name = self._canonical_name[name]
+                if name in staged:
+                    raise ValueError(f"Duplicate base update for shared parameter {name!r}")
                 staged[name] = source.detach().to(device="cpu", copy=True)
             deltas = self._deltas(self._active)
             self._commit_updates(
@@ -402,6 +414,22 @@ def _signature(tensor: torch.Tensor) -> tuple:
     )
 
 
+def _disjoint_packed_columns(left: torch.Tensor, right: torch.Tensor) -> bool:
+    """Prove two (possibly transposed) slices occupy separate columns of every row."""
+    if left.ndim != 2 or right.ndim != 2 or left.dtype != right.dtype:
+        return False
+
+    def columns(t):
+        (step, width), (pitch, _) = sorted(zip(t.stride(), t.shape))
+        if step != 1 or pitch <= 1:
+            return None
+        start = t.storage_offset() % pitch
+        return (pitch, start, start + width) if start + width <= pitch else None
+
+    a, b = columns(left), columns(right)
+    return bool(a and b and a[0] == b[0] and (a[2] <= b[1] or b[2] <= a[1]))
+
+
 class RuntimeWeightTransaction:
     """Prepare, install and acknowledge one rank's already-materialized weights."""
 
@@ -411,7 +439,7 @@ class RuntimeWeightTransaction:
         if not updates:
             raise ValueError("A runtime weight transaction must contain updates")
         names = set()
-        storages = set()
+        storages = {}
         self._devices = set()
         for update in updates:
             if not isinstance(update.name, str) or not update.name:
@@ -459,11 +487,12 @@ class RuntimeWeightTransaction:
                 span = stride * (size - 1) + span
             if target.numel():
                 storage = (target.device, target.untyped_storage().data_ptr())
-                if storage in storages:
+                peers = storages.setdefault(storage, [])
+                if any(not _disjoint_packed_columns(target, peer) for peer in peers):
                     raise ValueError(
                         "Aliased targets must be updated through a single owner"
                     )
-                storages.add(storage)
+                peers.append(target)
             for tensor in (target, source):
                 if tensor.device.type == "cuda":
                     self._devices.add(tensor.device)

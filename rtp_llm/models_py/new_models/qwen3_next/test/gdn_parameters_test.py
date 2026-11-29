@@ -234,6 +234,22 @@ class GdnOwnershipTest(unittest.TestCase):
             manager.update_tensors({"linear_attn." + k: -v for k, v in split.items()})
             torch.testing.assert_close(projection, -expected.in_proj_qkvz.weight, rtol=0, atol=0)
             torch.testing.assert_close(controls, -expected.in_proj_ba_w, rtol=0, atol=0)
+            # Mixed-attention FP4 uses disjoint column slices of one backing
+            # allocation. A single request must still update both owners.
+            live._pack_dense_input_projection()
+            manager = NewLoaderWeightManager(root, SimpleNamespace(
+                _mapped_checkpoint_name=NewModelLoader._mapped_checkpoint_name
+            ))
+            manager.update_tensors({"linear_attn." + k: v for k, v in split.items()})
+            torch.testing.assert_close(projection, expected.in_proj_qkvz.weight, rtol=0, atol=0)
+            torch.testing.assert_close(controls, expected.in_proj_ba_w, rtol=0, atol=0)
+            from rtp_llm.models_py.runtime_weight_update import RuntimeWeightTransaction, TensorUpdate
+
+            with self.assertRaisesRegex(ValueError, "Aliased targets"):
+                RuntimeWeightTransaction([
+                    TensorUpdate("all", projection, projection),
+                    TensorUpdate("overlap", projection[:1], projection[:1]),
+                ])
         conv = torch.arange(16 * 3, dtype=torch.float32).reshape(16, 1, 3)
         out = torch.arange(64, dtype=torch.float32).reshape(8, 8)
         common = {

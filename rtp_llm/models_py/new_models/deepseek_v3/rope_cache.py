@@ -3,7 +3,7 @@
 import torch
 
 from rtp_llm.config.deepseek_yarn import (
-    checkpoint_rope_parameters,
+    checkpoint_rope_theta,
     resolve_yarn_parameters,
     validate_yarn_parameters,
 )
@@ -22,16 +22,8 @@ def build_rope_cache(
 
     Returns [cos|sin] concatenated, shape [max_seq_len, rope_head_dim], float32.
     """
-    rope_parameters = checkpoint_rope_parameters(config_json)
-    rope_theta = rope_parameters.get(
-        "rope_theta", config_json.get("rope_theta", 10000.0)
-    )
-    if (
-        isinstance(rope_theta, bool)
-        or not isinstance(rope_theta, (int, float))
-        or rope_theta <= 0
-    ):
-        raise ValueError(f"DeepSeek rope_theta must be positive, got {rope_theta!r}")
+    rope = getattr(getattr(model_config, "attn_config", None), "rope_config", None)
+    rope_theta = checkpoint_rope_theta(config_json, getattr(rope, "base", 10000))
     rope_head_dim = config_json.get(
         "qk_rope_head_dim", config_json.get("rope_head_dim")
     )
@@ -47,7 +39,6 @@ def build_rope_cache(
         )
 
     yarn_parameters = resolve_yarn_parameters(config_json)
-    rope = getattr(getattr(model_config, "attn_config", None), "rope_config", None)
     if rope is not None:
         from rtp_llm.ops import RopeStyle
 

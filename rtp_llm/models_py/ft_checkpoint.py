@@ -122,17 +122,25 @@ class FTCheckpoint:
         root: Path,
         topology: CheckpointTopology,
         entries: Mapping[str, tuple[str, Path]],
+        *,
+        index_metadata=None,
     ):
         self.root = root
         self.topology = topology
         self.entries = dict(entries)
+        self.index_metadata = (
+            index_metadata
+            if index_metadata is not None
+            else {"weight_map": {key: path for key, path in entries.values()}}
+        )
         self.read_backend = "scratch"
         self._overlay = {}
 
     def apply_overlay(self, overlay):
-        # Preserve the database's exact checkpoint-name override semantics.
-        # Keep mmap-backed references, never a second runtime weight namespace.
-        self._overlay = dict(overlay.weights())
+        # Use physical names from all ranks: EPLB may read a peer's source
+        # shard later. An unrelated overlay must not open its tensor payload.
+        weight_map = self.index_metadata["weight_map"]
+        self._overlay = dict(overlay.weights(weight_map.__contains__))
 
     @classmethod
     def open(cls, model_path: str, topology: CheckpointTopology, *, num_layers=None):
@@ -227,9 +235,8 @@ class FTCheckpoint:
                     raise ValueError(
                         f"Unproven FT full-model layer coverage on {ranks}"
                     )
-        checkpoint = cls(root, topology, by_rank[requested])
+        checkpoint = cls(root, topology, by_rank[requested], index_metadata=metadata)
         checkpoint._by_rank = by_rank
-        checkpoint.index_metadata = metadata
         checkpoint.env_params = env
         return checkpoint
 

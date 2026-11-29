@@ -17,7 +17,13 @@ def write_ft_shards(
     max_size=6 * 1024**3,
     after_tensor=None,
     head_provenance=None,
+    producer_backend=None,
+    swizzle_a=False,
 ):
+    if producer_backend not in (None, "cuda", "rocm"):
+        raise ValueError(f"Unknown FT producer ABI: {producer_backend!r}")
+    if swizzle_a and producer_backend != "rocm":
+        raise ValueError("Swizzled FT kernels require a ROCm producer")
     os.makedirs(output_dir, exist_ok=True)
     filename_prefix = f"{output_dir}/model-{tp_rank:02d}-{dp_rank:02d}-"
     rank_prefix = f"rank_{tp_rank:02d}_{dp_rank:02d}_{ep_rank:02d}."
@@ -28,14 +34,17 @@ def write_ft_shards(
     def save_partition():
         path = f"{filename_prefix}part-{part:05d}.safetensors"
         source = (head_provenance or {}).get("source")
-        metadata = None
+        metadata = {}
+        if producer_backend is not None:
+            metadata["ft_export_backend"] = producer_backend
+            metadata["ft_swizzle_a"] = "1" if swizzle_a else "0"
         if source is not None and rank_prefix + "global.lm_head" in pending:
             if source not in ("lm_head", "embedding"):
                 raise ValueError("Unknown FT LM-head source")
-            metadata = {"ft_lm_head_source": source}
+            metadata["ft_lm_head_source"] = source
         for attempt in range(2):
             try:
-                save_file(pending, path, metadata=metadata)
+                save_file(pending, path, metadata=metadata or None)
                 return
             except Exception:
                 if attempt == 1:

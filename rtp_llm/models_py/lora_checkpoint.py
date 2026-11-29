@@ -151,7 +151,7 @@ def _merge_runtime_updates(model, adapter_name, updates):
         # Every target was staged before quantization or lives on another rank.
         return
     manager = RuntimeLoRAManager(
-        dict(model.named_parameters()),
+        dict(model.named_parameters(remove_duplicate=False)),
         delta_transforms=collect_lora_delta_transforms(model),
     )
     manager.load(adapter_name, updates)
@@ -203,12 +203,12 @@ class RankLocalCheckpointAdapters:
                 )
             updates = model_lora_checkpoint_updates(self._model, self._loader, path)
             if self._manager is None:
-                params = dict(self._model.named_parameters())
+                params = dict(self._model.named_parameters(remove_duplicate=False))
 
                 def validate_bindings():
                     # An EPLB switch may replace an nn.Parameter entirely;
                     # unchanged storage on the old object is not sufficient.
-                    live = dict(self._model.named_parameters())
+                    live = dict(self._model.named_parameters(remove_duplicate=False))
                     if live.keys() != params.keys() or any(
                         live[k] is not v for k, v in params.items()
                     ):

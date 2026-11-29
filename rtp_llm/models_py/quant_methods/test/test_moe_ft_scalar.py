@@ -179,19 +179,21 @@ class LegacyScalarFTTest(unittest.TestCase):
                 .contiguous()
                 .reshape(n, k)
             )
-            for channel in (False, True):
-                with tempfile.TemporaryDirectory() as root:
+            for channel, fnuz in ((False, False), (True, False), (False, True), (True, True)):
+                with self.subTest(channel=channel, fnuz=fnuz, swizzled=swizzled), tempfile.TemporaryDirectory() as root:
                     keys = "layers.0.k", "layers.0.s"
                     s = (
                         torch.arange(n).float() / 128 + 0.5
                         if channel
                         else torch.tensor([2.0])
                     )
+                    source = encoded.view(torch.float8_e4m3fnuz) if fnuz else encoded
+                    source_scale = s * 2 if fnuz else s
                     write_ft(
                         root,
                         {
-                            keys[0]: encoded.reshape(k, n) if channel else encoded,
-                            keys[1]: s.reshape(1, n) if channel else s,
+                            keys[0]: source.reshape(k, n) if channel else source,
+                            keys[1]: source_scale.reshape(1, n) if channel else source_scale.squeeze(),
                         },
                     )
                     checkpoint = FTCheckpoint.open(root, CheckpointTopology())

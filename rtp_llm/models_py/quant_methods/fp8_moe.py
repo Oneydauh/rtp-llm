@@ -805,7 +805,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             per_block_quant_like_legacy,
         )
 
-        if list(block_size) == [layer._FP8_BLOCK_SIZE, layer._FP8_BLOCK_SIZE]:
+        # Prequantized gate/up grids restart at their boundary; online
+        # quantization already tiled the fused matrix in execution order.
+        partial_join = (
+            getattr(layer, "_quant_family", None) == "fp8_per_block"
+            and layer.moe_inter_tp % block_size[0] != 0
+        )
+        if list(block_size) == [layer._FP8_BLOCK_SIZE] * 2 and not partial_join:
             runtime_dtype = _runtime_fp8_dtype(layer.w13.device)
             if layer.w13.dtype != runtime_dtype or layer.w2.dtype != runtime_dtype:
                 layer.w13.data, layer.w13_scale = self._requant_block_to_runtime_fp8(
@@ -904,7 +910,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w2 = nn.Parameter(new_w2.contiguous(), requires_grad=False)
         layer.w13_scale = torch.stack(new_w13_scale, dim=0).contiguous()
         layer.w2_scale = torch.stack(new_w2_scale, dim=0).contiguous()
-        del layer._fp8_source_grids
+        if hasattr(layer, "_fp8_source_grids"):
+            del layer._fp8_source_grids
+        # A joined tile just went through BF16 -> FP8; it no longer has the
+        # checkpoint's packed UE8M0 encoding, even on an FT reload.
+        if hasattr(layer, "_packed_block_fp8_ft"):
+            layer._packed_block_fp8_ft = set()
         logger.info(
             "[Fp8MoEMethod] requantized MoE fp8 block scales from %s to [128, 128]: "
             "w13=%s w13_scale=%s w2=%s w2_scale=%s",

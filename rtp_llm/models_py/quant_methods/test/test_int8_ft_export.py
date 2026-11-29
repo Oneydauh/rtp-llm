@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from rtp_llm.config.quant_config import Int8PerTensorQuantConfig
@@ -181,6 +182,10 @@ class Int8FTExportTest(unittest.TestCase):
             save_file(values, source / "model.safetensors")
             self.export(str(source), str(destination))
             files = sorted(destination.glob("*.safetensors"))
+            for shard in files:
+                with safe_open(shard, framework="pt") as handle:
+                    self.assertEqual(handle.metadata()["ft_export_backend"], "cuda")
+                    self.assertEqual(handle.metadata()["ft_swizzle_a"], "0")
             actual = {
                 key: value for path in files for key, value in load_file(path).items()
             }

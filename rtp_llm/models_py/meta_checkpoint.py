@@ -23,6 +23,14 @@ class MetaLlamaCheckpoint:
         params_path = root / "params.json"
         if not params_path.is_file():
             return None
+        # A directory may retain the original Meta export next to a converted
+        # model. An explicit HF/FT index selects the published artifact; let
+        # the indexed reader validate it (including malformed indexes).
+        if any(
+            (root / name).exists()
+            for name in ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+        ):
+            return None
         shards = {}
         for path in root.iterdir():
             match = _SHARD.fullmatch(path.name)

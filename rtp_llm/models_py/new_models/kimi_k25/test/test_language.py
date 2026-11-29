@@ -248,6 +248,8 @@ class KimiLanguageTest(unittest.TestCase):
             ({}, {}, 50000),
             ({"rope_theta": 20000}, {}, 20000),
             ({"rope_theta": 20000}, {"rope_theta": 30000}, 30000),
+            ({}, {"rope_theta": None, "rope_parameters": {"rope_theta": None}}, 50000),
+            ({"rope_theta": 20000}, {"rope_parameters": {"rope_theta": None}}, 20000),
             (
                 {},
                 {"rope_theta": 30000, "rope_parameters": {"rope_theta": 40000}},
