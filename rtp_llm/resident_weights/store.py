@@ -38,8 +38,9 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar, Union
 
-# Records follow decoupled GPU/host idle stages and are held over a connection; stop older stores first.
-PROTOCOL = 8
+# Version 9 binds host-file retains to slot generations; older daemons ignored
+# that scope and kept retired host tables indefinitely. Stop older stores first.
+PROTOCOL = 9
 # SCM_RIGHTS carries at most 253 descriptors per message.
 MAX_FDS_PER_FRAME = 200
 # One hung client must not block the single-threaded store for every other GPU on this host.
@@ -536,6 +537,7 @@ class _PublishedSlot:
 class _RetainedFile:
     fd: int  # holds LOCK_SH on the host table file
     lock_path: str
+    owners: Set[Optional[str]] = field(default_factory=set)
 
 
 @dataclass
@@ -730,13 +732,20 @@ def publish_slot(
     hold: bool = False,
 ) -> Optional[socket.socket]:
     """Publish ``record``; with ``hold=True``, keep and return the connection holding this record."""
-    _, _, sock = _exchange(
+    _, sock = publish_slot_with_generation(store_name, slot_key, record, fds, hold)
+    return sock
+
+
+def publish_slot_with_generation(
+    store_name: str, slot_key: str, record: SlotRecord, fds: Sequence[int], hold: bool
+) -> Tuple[Optional[str], Optional[socket.socket]]:
+    reply, _, sock = _exchange(
         store_name,
         StoreRequest(StoreOp.PUBLISH, slot_key=slot_key, record=record, hold=hold),
         fds,
         keep_open=hold,
     )
-    return sock
+    return reply.generation, sock
 
 
 def attach_slot(
@@ -808,11 +817,17 @@ def eplb_commit(
     )
 
 
-def retain_host_file(store_name: str, file_path: str, lock_path: str) -> bool:
+def retain_host_file(
+    store_name: str, file_path: str, lock_path: str, *,
+    slot_key: Optional[str] = None, generation: Optional[str] = None,
+) -> bool:
     """Ask the store to hold LOCK_SH on a host table so "the last reader deletes it" cannot fire."""
     reply, _ = request(
         store_name,
-        StoreRequest(StoreOp.RETAIN_FILE, file_path=file_path, lock_path=lock_path),
+        StoreRequest(
+            StoreOp.RETAIN_FILE, file_path=file_path, lock_path=lock_path,
+            slot_key=slot_key, expected_generation=generation,
+        ),
     )
     return bool(reply.retained)
 
@@ -1933,8 +1948,12 @@ class _Store:
         return StoreReply(), []
 
     def _retain(self, req: StoreRequest) -> Tuple[StoreReply, List[int]]:
+        if req.slot_key is not None:
+            slot = self.slots.get(req.slot_key)
+            if slot is None or slot.generation != req.expected_generation:
+                return StoreReply(retained=False), []
         return (
-            StoreReply(retained=self._retain_host_file(req.file_path, req.lock_path)),
+            StoreReply(retained=self._retain_host_file(req.file_path, req.lock_path, req.slot_key)),
             [],
         )
 
@@ -1949,6 +1968,12 @@ class _Store:
         for conn in slot.holders:
             conn.close()
         _close(slot.fds)
+        for path, entry in list(self.retained_files.items()):
+            entry.owners.discard(slot_key)
+            if not entry.owners:
+                os.close(entry.fd)
+                del self.retained_files[path]
+                _delete_unused(path, entry.lock_path)
         print(
             f"{time.ctime()} dropped {slot_key}{': ' + why if why else ''}", flush=True
         )
@@ -1963,9 +1988,15 @@ class _Store:
             _delete_unused(path, entry.lock_path)
         self.retained_files.clear()
 
-    def _retain_host_file(self, file_path: str, lock_path: str) -> bool:
-        if file_path in self.retained_files:
-            return True
+    def _retain_host_file(self, file_path: str, lock_path: str, slot_key=None) -> bool:
+        previous = self.retained_files.get(file_path)
+        if previous is not None:
+            try:
+                if os.path.samestat(os.fstat(previous.fd), os.stat(file_path)):
+                    previous.owners.add(slot_key)
+                    return True
+            except OSError:
+                return False
         try:
             fd = os.open(file_path, os.O_RDONLY)
         except OSError:
@@ -1975,7 +2006,11 @@ class _Store:
         except OSError:
             os.close(fd)
             return False
-        self.retained_files[file_path] = _RetainedFile(fd, lock_path)
+        owners = previous.owners if previous is not None else set()
+        owners.add(slot_key)
+        self.retained_files[file_path] = _RetainedFile(fd, lock_path, owners)
+        if previous is not None:
+            os.close(previous.fd)
         return True
 
 

@@ -26,7 +26,8 @@ class KimiK25ForCausalLM(DeepSeekV32ForCausalLM):
     @staticmethod
     def _read_config_json(ckpt_path):
         config = read_config_json(ckpt_path)
-        text = config.get("text_config")
+        # Match KimiK25._create_config: text fields may live at the root.
+        text = config.get("text_config") or config
         if not isinstance(text, dict):
             raise ValueError("Kimi-K2.5 requires a nested text_config")
         # Kimi checkpoints default to base 50000, not DeepSeek's 10000.

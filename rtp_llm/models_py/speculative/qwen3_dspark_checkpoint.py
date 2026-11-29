@@ -42,11 +42,19 @@ def target_layer_ids(config):
 
 
 def absolute_d2t(name, source, draft_vocab, target_vocab):
-    if (
-        source.ndim != 1
-        or source.numel() != draft_vocab
-        or source.dtype not in (torch.int32, torch.int64)
-    ):
+    integer = source.dtype in (
+        torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64,
+        torch.uint16, torch.uint32,
+    )
+    # The legacy Speculators offset transform widened numeric tables to int64.
+    # Only accept floating encodings when every value is exactly an integer.
+    exact_offsets = (
+        name == "d2t"
+        and source.dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+        and torch.equal(source, source.to(torch.int64).to(source.dtype))
+        and bool(torch.isfinite(source).all())
+    )
+    if source.ndim != 1 or source.numel() != draft_vocab or not (integer or exact_offsets):
         raise ValueError(
             "DSpARK d2t must be an integer map with one row per draft token"
         )

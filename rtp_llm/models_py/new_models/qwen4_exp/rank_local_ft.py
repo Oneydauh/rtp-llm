@@ -10,7 +10,7 @@ from copy import copy
 import torch
 
 from rtp_llm.models_py.downstream_heads import needs_generation_projection
-from rtp_llm.models_py.ft_checkpoint import RuntimeTensorBinding
+from rtp_llm.models_py.ft_checkpoint import RuntimeTensorBinding, ft_lm_head_source
 from rtp_llm.models_py.new_models.qwen4_exp.target_weights import Qwen4CheckpointPlan
 from rtp_llm.models_py.quant_methods.channel_tensor_moe_ft import (
     nonblock_moe_ft_bindings,
@@ -109,21 +109,25 @@ def rank_local_plan(config, load, ft, *, draft=False):
     return plan
 
 
-def _pruned_ft_head(ft, head):
+def _selected_ft_head(ft, head, *, tied=False):
     # WeightConverter uses a fresh ModelArgs with pruning disabled. Its
     # global.lm_head is in original token order, partitioned after padding;
     # the input embedding, by contrast, is partitioned on hidden columns.
     name = "global.lm_head"
     tp = ft.topology.tp_size
     shape = ft.read_rank_slice(name, 0)
-    if (
-        len(shape) != 2 or shape[1] != head.hidden_size
-        or shape[0] * tp < head.checkpoint_vocab_size
-    ):
+    if tied:
+        vocab_size, hidden_size = head.full_shape
+        local_rows = head.weight.shape[0]
+        start = ft.topology.tp_rank * local_rows
+        ids = range(start, min(start + local_rows, vocab_size))
+    else:
+        vocab_size, hidden_size = head.checkpoint_vocab_size, head.hidden_size
+        ids = head.local_output_vocab_ids
+    if len(shape) != 2 or shape[1] != hidden_size or shape[0] * tp < vocab_size:
         raise ValueError("Qwen4 FT LM head does not cover the original vocabulary")
     rows_per_peer, _ = shape
     selected = []
-    ids = head.local_output_vocab_ids
     for peer in range(tp):
         if ft.read_rank_slice(name, peer) != shape:
             raise ValueError("Inconsistent Qwen4 FT LM head shard shapes")
@@ -139,7 +143,11 @@ def _pruned_ft_head(ft, head):
             if len(offsets) != span.shape[0]:
                 span = span.index_select(0, torch.tensor(offsets, device=span.device) - first)
             selected.append(span)
-    values = torch.cat(selected, dim=0) if selected else head.weight.new_empty((0, head.hidden_size), device="cpu")
+    values = torch.cat(selected, dim=0) if selected else head.weight.new_empty((0, hidden_size), device="cpu")
+    if tied:
+        padded = values.new_zeros(head.weight.shape)
+        padded[:len(ids)].copy_(values)
+        return padded
     return head.prepare_local_checkpoint_weight(values)
 
 
@@ -180,7 +188,12 @@ def load_rank_local(model, ft, *, draft=False):
     elif getattr(model.lm_head, "output_vocab_ids", ()):
         bindings.append(RuntimeTensorBinding(
             ("global.lm_head",), "lm_head.weight", identity,
-            read=lambda: (_pruned_ft_head(ft, model.lm_head),),
+            read=lambda: (_selected_ft_head(ft, model.lm_head),),
+        ))
+    elif "lm_head.weight" not in loans and ft_lm_head_source(ft) == "embedding":
+        bindings.append(RuntimeTensorBinding(
+            ("global.lm_head",), "lm_head.weight", identity,
+            read=lambda: (_selected_ft_head(ft, model.lm_head, tied=True),),
         ))
     elif "lm_head.weight" not in loans:
         add("global.lm_head", "lm_head.weight")

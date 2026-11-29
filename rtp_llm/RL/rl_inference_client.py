@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import hashlib
 import logging
 from typing import Any, Callable, Dict, List, Optional
 
@@ -14,6 +15,8 @@ from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2 import (
 )
 from rtp_llm.cpp.model_rpc.proto.model_rpc_service_pb2_grpc import RpcServiceStub
 
+_BUSY_UPDATE_DETAIL = "Weight update busy; retry after every rank is idle"
+
 
 class AsyncRpcInferenceClient:
     # Common gRPC channel options
@@ -24,7 +27,11 @@ class AsyncRpcInferenceClient:
     ]
 
     def __init__(self, members: List[str]):
-        self._server_addresses = members
+        self._server_addresses = tuple(members)
+        if not members or len(set(members)) != len(members):
+            raise ValueError("Expected at least one distinct RPC server address")
+        self._update_lifecycle = asyncio.Lock()
+        self._pending_update = None
         logging.info(
             f"Initialized async RPC client with servers: {self._server_addresses}"
         )
@@ -143,6 +150,12 @@ class AsyncRpcInferenceClient:
         """
         Broadcast weight update request to all servers concurrently
 
+        Pause the complete cohort before calling. On partial rejection, retain
+        this client and the original, unchanged IPC buffer until acknowledged.
+        If a response was lost, keep the cohort paused and recover from a known
+        checkpoint: the legacy RPC cannot distinguish loss before/after commit.
+        This client cannot fence an independent sender using the raw rank RPC.
+
         :param model_name: Model name for the weight update
         :param description: Description of the weight update
         :param method_name: Optimization method name
@@ -158,14 +171,67 @@ class AsyncRpcInferenceClient:
             req: UpdateWeightsRequestPB,
             timeout_val: Optional[float],
         ):
-            if timeout_val:
-                return await stub.UpdateWeights(req, timeout=timeout_val)
-            else:
-                return await stub.UpdateWeights(req)
+            # This specific rejection is issued before any tensor is written.
+            # Retry *this rank*, not the broadcast: a peer may already have
+            # committed. An ambiguous transport failure is never replayed.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + timeout_val if timeout_val else None
+            delay = 0.05
+            while True:
+                remaining = None if deadline is None else deadline - loop.time()
+                if remaining is not None and remaining <= 0:
+                    raise TimeoutError("Weight update deadline expired")
+                try:
+                    return await stub.UpdateWeights(req, timeout=remaining)
+                except grpc.aio.AioRpcError as error:
+                    if (
+                        error.code() != StatusCode.ABORTED
+                        or error.details() != _BUSY_UPDATE_DETAIL
+                        or remaining is None
+                        or deadline - loop.time() <= delay
+                    ):
+                        raise
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 0.5)
 
-        return await self._broadcast_request(
-            rpc_func, request, timeout, "weight update request"
-        )
+        # Acknowledgements belong to a single paused cohort. Do not let a
+        # different update, or restart on even one rank, hide a partial write.
+        # Store a digest, not the IPC descriptor itself.
+        identity = hashlib.sha256(request.SerializeToString()).digest()
+        async with self._update_lifecycle:
+            if self._pending_update is None:
+                self._pending_update = identity, dict.fromkeys(self._server_addresses, "retry")
+            previous, ranks = self._pending_update
+            if identity != previous:
+                raise RuntimeError("Previous weight update has not completed on all ranks")
+
+            async def send(address):
+                if ranks[address] != "retry":
+                    return
+                # A cancelled or disconnected RPC might already have written.
+                # Do not blindly apply it again.
+                ranks[address] = "unknown"
+                try:
+                    await self._send_request(address, rpc_func, request, timeout, "weight update")
+                except (ConnectionError, TimeoutError) as exc:
+                    error = exc.__cause__
+                    if isinstance(error, grpc.aio.AioRpcError) and (
+                        error.code() == StatusCode.FAILED_PRECONDITION
+                        or (
+                            error.code() == StatusCode.ABORTED
+                            and error.details() == _BUSY_UPDATE_DETAIL
+                        )
+                    ):
+                        ranks[address] = "retry"
+                    logging.error("Weight update to %s did not complete: %s", address, exc)
+                else:
+                    ranks[address] = "ack"
+
+            await asyncio.gather(*(send(address) for address in self._server_addresses), return_exceptions=True)
+            status = {address: state == "ack" for address, state in ranks.items()}
+            if all(status.values()) or all(state == "retry" for state in ranks.values()):
+                self._pending_update = None
+            return status
 
     async def pause_servers(
         self,
@@ -217,6 +283,12 @@ class AsyncRpcInferenceClient:
         :param timeout: Request timeout in seconds
         :return: Dictionary mapping server address to success status
         """
+        async with self._update_lifecycle:
+            if self._pending_update is not None:
+                raise RuntimeError("Cannot restart: weight update not acknowledged by every rank")
+            return await self._restart_acknowledged_servers(address, timeout)
+
+    async def _restart_acknowledged_servers(self, address, timeout):
         request = EmptyPB()
 
         async def rpc_func(
@@ -313,17 +385,9 @@ async def main():
         else:
             failed_servers = [k for k, v in pause_results.items() if not v]
             print(f"Failed to pause servers: {failed_servers}")
+            return
 
-        # 3. 并发重启所有服务器
-        print("Restarting all servers concurrently...")
-        restart_results = await client.restart_servers(timeout=10.0)
-        if all(restart_results.values()):
-            print("All servers restarted successfully")
-        else:
-            failed_servers = [k for k, v in restart_results.items() if not v]
-            print(f"Failed to restart servers: {failed_servers}")
-
-        # 4. 并发广播权重更新请求
+        # 3. 全部暂停后再广播更新；替换示例中的 IPC 描述。
         print("Broadcasting weight update concurrently...")
         update_results = await client.update_weights(
             model_name="example_model",
@@ -338,6 +402,13 @@ async def main():
         else:
             failed_servers = [k for k, v in update_results.items() if not v]
             print(f"Failed to update on servers: {failed_servers}")
+            return
+
+        # 4. 只在每个 rank 都确认更新后恢复。
+        restart_results = await client.restart_servers(timeout=10.0)
+        if not all(restart_results.values()):
+            print("Failed to restart every server")
+            return
 
         # 5. 单独操作特定服务器
         print("Checking specific server health...")

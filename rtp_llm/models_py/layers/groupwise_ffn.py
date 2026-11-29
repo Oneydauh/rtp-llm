@@ -36,6 +36,15 @@ def _linear(cls, padded_cls, width, widths, kwargs):
         # even across a projection boundary. With TP, pad each projection
         # BEFORE the split, as OldLoader's FFN transpose_pad/pad_w13 did.
         if tp == 1:
+            block_n, _ = config.fp8_block_size
+            if (cls is MergedColumnParallelLinear and gate_up
+                    and config.quant_type != "fp8_block_online" and width % block_n):
+                physical = math.ceil(width / block_n) * block_n
+                layer = _TP1BlockGateUp(**widths(physical), **kwargs)
+                layer.checkpoint_intermediate_size = width
+                layer.padded_intermediate_size = physical
+                layer.register_buffer("output_rows", torch.arange(width * len(layer.shard_names)), persistent=False)
+                return layer
             return cls(**widths(width), **kwargs)
         block_n, block_k = config.fp8_block_size
         alignment = tp * math.lcm(block_n if gate_up else 1, block_k if down else 1)
@@ -156,7 +165,10 @@ class _PaddedFFN:
                             fill = 0xffffffff // ((1 << bits) - 1)
                     out_shape = list(tensor.shape)
                     out_shape[axis] = count * width
-                    result = tensor.new_full(out_shape, fill)
+                    if fill == 0 and str(tensor.dtype).startswith("torch.float8_"):
+                        result = tensor.view(torch.uint8).new_zeros(out_shape).view(tensor.dtype)
+                    else:
+                        result = tensor.new_full(out_shape, fill)
                     if part == "g_idx":
                         result = torch.arange(width, dtype=tensor.dtype, device=tensor.device) // group
                     actual = tensor.shape[axis] // count
@@ -169,6 +181,56 @@ class _PaddedFFN:
 
 class _PaddedGateUp(_PaddedFFN, MergedColumnParallelLinear):
     pass
+
+
+class _TP1BlockGateUp(_PaddedGateUp):
+    """Split scales start fresh at each projection; fused scales never restart."""
+
+    _resident_runtime_buffers = ("output_rows",)
+    _checkpoint_update_buffers = ("output_rows",)
+
+    def checkpoint_read_spec(self, name, shape):
+        # TP1 reads every source row, in both encodings.
+        return None
+
+    def load_weights(self, weights):
+        logical = self.checkpoint_intermediate_size
+        padded = self.padded_intermediate_size
+        parts = len(self.shard_names)
+        for name, value in weights.items():
+            split = self._get_shard_id(name) >= 0
+            param = self._get_param_name(name)
+            if split and self._fused_loaded_parameters or not split and self._loaded_parameter_shards:
+                raise ValueError(f"Mixed split/fused FP8 grids at {self.prefix}")
+            if split:
+                super().load_weights({name: value})
+            else:
+                tensor, _ = unwrap_checkpoint_tensor(value)
+                if param == "weight_scale_inv":
+                    block, _ = self.fp8_scale_block_size()
+                    actual, target, fill = math.ceil(parts * logical / block), parts * padded // block, 1
+                    axis = 0
+                elif param == "weight" or param == "bias":
+                    axis, _, _ = self._axis(name, tuple(tensor.shape))
+                    actual, target, fill = parts * logical, parts * padded, 0
+                else:
+                    raise ValueError(f"Unexpected block FP8 tensor {self.prefix}.{name}")
+                if tensor.shape[axis] != actual:
+                    raise ValueError(f"Invalid fused FP8 source shape for {self.prefix}.{name}")
+                shape = list(tensor.shape)
+                shape[axis] = target
+                if str(tensor.dtype).startswith("torch.float8_"):
+                    result = tensor.view(torch.uint8).new_zeros(shape).view(tensor.dtype)
+                else:
+                    result = tensor.new_full(shape, fill)
+                result.narrow(axis, 0, actual).copy_(tensor)
+                MergedColumnParallelLinear.load_weights(self, {name: result})
+            if param == "weight":
+                rows = torch.arange(parts * logical, device=self.output_rows.device)
+                self.output_rows.copy_(rows + (rows // logical) * (padded - logical) if split else rows)
+
+    def forward(self, x):
+        return super().forward(x).index_select(-1, self.output_rows)
 
 
 class _PaddedDown(_PaddedFFN, RowParallelLinear):

@@ -109,9 +109,16 @@ class UnquantizedLinearMethod(QuantizeMethodBase):
                     "Dense runtime storage changed; finalize weights again before inference"
                 )
             shape = x.shape[:-1]
-            return executor(x.reshape(-1, x.shape[-1])).reshape(
-                *shape, layer.weight.shape[0]
-            )
+            if not x.numel():
+                return x.new_empty((*shape, layer.weight.shape[0]))
+            rows = x.reshape(-1, x.shape[-1])
+            # hipb_mm accepts pitched row- or column-major matrices, but
+            # asserts on layouts such as a feature slice with stride two.
+            m, k = rows.shape
+            sm, sk = rows.stride()
+            if not ((sk == 1 and sm >= k) or (sm == 1 and sk >= m)):
+                rows = rows.contiguous()
+            return executor(rows).reshape(*shape, layer.weight.shape[0])
         if layer.weight.is_cuda and torch.version.hip is not None:
             raise RuntimeError("ROCm dense weights must be finalized before inference")
         if getattr(layer, "_dense_swizzled", False):

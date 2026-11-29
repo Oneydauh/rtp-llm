@@ -103,6 +103,44 @@ def source_weights():
 
 
 class CpuFp8LoadTest(unittest.TestCase):
+    def test_tp1_split_and_fused_ffn_keep_native_block_scales(self):
+        from safetensors.torch import load_file
+        from rtp_llm.models_py.fst_range_reader import iter_fst_range_tensors
+        from rtp_llm.models_py.layers.groupwise_ffn import merged_ffn_linear
+
+        width, k, tile = 96, 128, 128
+        for fused in (False, True):
+            names = ("",) if fused else ("gate_proj.", "up_proj.")
+            scales = ([2., 5.],) if fused else ([2.], [5.])
+            tensors = {}
+            expected = []
+            for prefix, factors in zip(names, scales):
+                n = 2 * width if fused else width
+                weight = (torch.arange(n * k).reshape(n, k) % 5).to(torch.float8_e4m3fn)
+                scale = torch.tensor(factors).unsqueeze(1)
+                tensors[prefix + "weight"] = weight
+                tensors[prefix + "weight_scale_inv"] = scale
+                expected.append(weight.float() * scale.repeat_interleave(tile, 0)[:n])
+            with tempfile.TemporaryDirectory() as root:
+                path = root + "/model.safetensors"
+                save_file(tensors, path)
+                for reader in checkpoint_readers("scratch", "fst"):
+                    layer = merged_ffn_linear(input_size=k, output_size=2 * width,
+                        tp_size=1, tp_rank=0, quant_config=QuantizationConfig("fp8_block"),
+                        prefix="mlp.gate_up_proj", shard_names=["gate_proj", "up_proj"])
+                    values = (load_file(path).items() if reader == "scratch"
+                              else iter_fst_range_tensors([path]))
+                    for key, value in values:
+                        layer.load_weights({key: value})
+                    layer.validate_weights_loaded()
+                    matrix = layer.weight.float() * layer.weight_scale_inv.float().repeat_interleave(tile, 0)
+                    reference = torch.cat(expected)
+                    self.assertTrue(torch.equal(matrix.index_select(0, layer.output_rows), reference))
+                    with mock.patch.object(layer.quant_method, "apply",
+                            side_effect=lambda mod, x, bias: x @ matrix.T):
+                        x = torch.ones(1, k)
+                        self.assertTrue(torch.equal(layer(x), x @ reference.T))
+
     def test_custom_block_expert_resident_replay(self):
         from safetensors import safe_open
 

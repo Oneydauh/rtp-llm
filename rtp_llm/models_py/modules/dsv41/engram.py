@@ -475,7 +475,7 @@ class _PinnedSharedTable:
         loader: Optional[Callable[[], tuple]] = None,
         table_shape: Optional[tuple] = None,
         load_into: Optional[Callable[[mmap.mmap], None]] = None,
-        require_existing: bool = False,
+        before_rebuild: Optional[Callable[[], None]] = None,
         resident_manager=None,
     ):
         digest = hashlib.sha256(source_identity.encode()).hexdigest()[:24]
@@ -515,8 +515,8 @@ class _PinnedSharedTable:
                     partial.unlink(missing_ok=True)
             _prune_expired_engram_tables()
             if not data_path.exists():
-                if require_existing:
-                    raise RuntimeError(f"Published resident Engram host table is missing: {data_path}")
+                if before_rebuild is not None:
+                    before_rebuild()
                 free = shutil.disk_usage(data_path.parent).free
                 if free < total_bytes:
                     raise RuntimeError(

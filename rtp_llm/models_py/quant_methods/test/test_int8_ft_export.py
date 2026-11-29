@@ -98,6 +98,19 @@ class Int8FTExportTest(unittest.TestCase):
                         expert_bias, torch.stack((expected, expected)), atol=0, rtol=0
                     )
 
+    def test_ordinary_expert_export_keeps_seven_argument_backend_hook(self):
+        class LegacyBackend(CudaImpl):
+            def preprocess_groupwise_weight_params(self, w, z, s, device, gptq, awq, bits):
+                return w, z, s
+
+        backend = LegacyBackend.__new__(LegacyBackend)
+        tensors = [torch.arange(24).reshape(2, 3, 4) for _ in range(3)]
+        actual = backend.preprocess_moe_groupwise_weight_params(
+            *tensors, "cpu", False, True, 4
+        )
+        for result, source in zip(actual, tensors):
+            torch.testing.assert_close(result, source.transpose(1, 2))
+
     def export(self, source, destination, tp=1):
         # Use production tensor descriptors and LoadConfig. This fixture
         # exercises FTExportWeights._records/write_ft_shards, not server init.

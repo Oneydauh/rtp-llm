@@ -50,6 +50,12 @@ class CheckpointContractTest(unittest.TestCase):
         for value in (torch.ones(2), torch.ones((4, 1)), torch.tensor([0, 1, 2, 12])):
             with self.assertRaises(ValueError):
                 absolute_d2t("d2t", value, 4, 8)
+        for dtype in (torch.int16, torch.uint8, torch.float32):
+            offsets = torch.tensor([0, 1, 2, 3], dtype=dtype)
+            self.assertEqual(absolute_d2t("d2t", offsets, 4, 8).tolist(), [0, 2, 4, 6])
+        for bad in (0.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                absolute_d2t("d2t", torch.tensor([0, 1, bad, 2]), 4, 8)
 
     def test_no_broad_weight_exclusions(self):
         self.assertFalse(is_inference_weight("confidence_head.proj.weight"))

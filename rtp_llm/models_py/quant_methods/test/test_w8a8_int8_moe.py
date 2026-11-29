@@ -297,6 +297,18 @@ class W8A8Int8MoETest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load(values)
 
+    def test_checkpoint_scale_precision_is_widened_before_dispatch(self):
+        for dtype in (torch.float16, torch.bfloat16):
+            values = self.checkpoint()
+            key = "experts.0.down_proj.weight_scale"
+            values[key] = values[key].to(dtype)
+            for reader in checkpoint_readers("scratch", "fst"):
+                with self.subTest(dtype=dtype, reader=reader):
+                    loaded = self.load(values, method=reader)
+                    torch.testing.assert_close(
+                        loaded.w2_scale[0], values[key].float(), atol=0, rtol=0
+                    )
+
     def test_grouped_preflight_checks_callable_symbols_and_deepep_apis(self):
         masked = "m_grouped_gemm_int8_int8_bf16_nt_masked"
         contiguous = "m_grouped_gemm_int8_int8_bf16_nt_contiguous"

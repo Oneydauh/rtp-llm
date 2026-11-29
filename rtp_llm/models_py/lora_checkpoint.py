@@ -295,14 +295,25 @@ def read_lora_checkpoint(path: str) -> list[LoRAUpdate]:
         "use_dora",
         "fan_in_fan_out",
         "modules_to_save",
-        "rank_pattern",
-        "alpha_pattern",
         "lora_bias",
     ):
         if config.get(option):
             raise NotImplementedError(
                 f"LoRA checkpoint option {option!r} has not been adapted"
             )
+    # Exporters may spell out the global value for individual modules.
+    # Such a pattern cannot change any factor's rank or scaling.
+    for option, default in (("rank_pattern", rank), ("alpha_pattern", alpha)):
+        pattern = config.get(option, {})
+        if pattern is None:
+            continue
+        if not isinstance(pattern, dict) or any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or value != default
+            for value in pattern.values()
+        ):
+            raise NotImplementedError(f"Non-uniform LoRA {option} is unsupported")
     if config.get("bias", "none") != "none":
         raise NotImplementedError("LoRA checkpoint bias updates have not been adapted")
     scale = alpha / (math.sqrt(rank) if config.get("use_rslora", False) else rank)

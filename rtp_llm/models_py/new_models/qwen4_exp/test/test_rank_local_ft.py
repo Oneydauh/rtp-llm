@@ -12,7 +12,7 @@ from rtp_llm.models_py.model_loader import NewLoaderConfig
 from rtp_llm.models_py.new_models.qwen4_exp.target_weights import Qwen4TargetWeights
 
 
-def write_rank_pair(root, *, archive_head=True, unknown_source=False, fp32_head=False):
+def write_rank_pair(root, *, archive_head=True, unknown_source=False, fp32_head=False, tied=False):
     text = dict(
         num_hidden_layers=1,
         hidden_size=16,
@@ -36,12 +36,14 @@ def write_rank_pair(root, *, archive_head=True, unknown_source=False, fp32_head=
     if fp32_head:
         # A real 30-row head yields two 16-row shards under sp_0_pad8.
         text.update(vocab_size=30, input_vocab_size=32)
+    if tied:
+        text.update(vocab_size=30, input_vocab_size=48, tie_word_embeddings=True)
     (root / "config.json").write_text(json.dumps({"text_config": text}))
     weight_map = {}
     for rank in range(2):
-        shapes = {"global.embedding": (32, 8)}
+        shapes = {"global.embedding": (text.get("input_vocab_size", 32), 8)}
         if archive_head:
-            shapes["global.lm_head"] = (16, 16)
+            shapes["global.lm_head"] = (24 if tied else 16, 16)
         if unknown_source:
             shapes["global.unexpected"] = (1,)
         for prefix in (
@@ -112,6 +114,7 @@ def write_rank_pair(root, *, archive_head=True, unknown_source=False, fp32_head=
         json.dumps(
             {
                 "is_ft_style_weight": True,
+                **({"ft_lm_head_source": "embedding"} if tied else {}),
                 "ft_export_backend": "cuda",
                 "__env__params__": {"TP_SIZE": 2, "EP_SIZE": 2},
                 "weight_map": weight_map,
@@ -122,9 +125,9 @@ def write_rank_pair(root, *, archive_head=True, unknown_source=False, fp32_head=
 
 class Qwen4FTTest(unittest.TestCase):
     def check_rank1(self, backend, pruned=False, restart=False, *, embedding_task=False,
-                    archive_head=True, unknown_source=False, fp32_head=False):
+                    archive_head=True, unknown_source=False, fp32_head=False, tied=False):
         with tempfile.TemporaryDirectory() as directory:
-            write_rank_pair(Path(directory), archive_head=archive_head, unknown_source=unknown_source, fp32_head=fp32_head)
+            write_rank_pair(Path(directory), archive_head=archive_head, unknown_source=unknown_source, fp32_head=fp32_head, tied=tied)
             topology = CheckpointTopology(tp_size=2, tp_rank=1, ep_size=2, ep_rank=1)
             ft = FTCheckpoint.open(directory, topology)
             ft.read_backend = backend
@@ -180,6 +183,11 @@ class Qwen4FTTest(unittest.TestCase):
                 expected = full.new_zeros(8, 16)
                 expected[:3] = full[[10, 29, 31]]
                 torch.testing.assert_close(model.lm_head.weight, expected)
+            elif tied:
+                full = torch.cat([ft.read_rank_slice("global.lm_head", peer, (slice(None), slice(None))) for peer in range(2)])
+                expected = full.new_zeros((16, 16))
+                expected[:14] = full[16:30]
+                torch.testing.assert_close(model.lm_head.weight, expected)
             else:
                 torch.testing.assert_close(model.lm_head.weight, ft.read("global.lm_head"))
             torch.testing.assert_close(
@@ -221,6 +229,11 @@ class Qwen4FTTest(unittest.TestCase):
 
     def test_rank1_attention_experts_and_global_parameters(self):
         self.check_rank1("scratch")
+
+    def test_embedding_derived_ft_head_crosses_source_shard_boundary(self):
+        for backend in checkpoint_readers("scratch", "fastsafetensors"):
+            with self.subTest(backend=backend):
+                self.check_rank1(backend, tied=True)
 
     def test_unpruned_fp32_archive_keeps_head_dtype_and_pad8_shard(self):
         for backend in checkpoint_readers("scratch", "fastsafetensors"):

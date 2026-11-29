@@ -199,6 +199,8 @@ def prepare_quantized_weight_updates(module, weights) -> list[TensorUpdate]:
     if staged._parameters.keys() != module._parameters.keys():
         raise RuntimeError("Quantized update changed parameter registrations")
     updates = []
+    for name in getattr(module, "_checkpoint_update_buffers", ()):
+        updates.append(TensorUpdate(name, getattr(module, name), getattr(staged, name).detach().cpu().clone()))
     for name, target in module._parameters.items():
         source = staged._parameters[name]
         if target is None and source is None:

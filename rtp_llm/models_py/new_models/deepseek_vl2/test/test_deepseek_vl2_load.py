@@ -68,6 +68,20 @@ def weights():
 
 
 class DeepSeekVLV2LoadTest(unittest.TestCase):
+    def test_null_kv_rank_is_not_an_mla_declaration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            config = language_config(path)
+            config_file = path / "config.json"
+            raw = json.loads(config_file.read_text())
+            del raw["language_config"]["use_mla"]
+            raw["language_config"]["kv_lora_rank"] = None
+            config_file.write_text(json.dumps(raw))
+            tensors = weights()
+            save_file(tensors, str(path / "model.safetensors"))
+            owner = NewModelLoader(config, make_load_config(), model_path=directory).load()
+            torch.testing.assert_close(owner.embed_tokens.weight, tensors["language.model.embed_tokens.weight"])
+
     def test_declared_top_level_classifier_survives_language_filter(self):
         from dataclasses import replace
 

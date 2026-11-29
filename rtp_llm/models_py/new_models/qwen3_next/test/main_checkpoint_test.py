@@ -262,11 +262,26 @@ class Qwen3NextLoadTest(unittest.TestCase):
                 with self.subTest(name=name):
                     torch.testing.assert_close(cold.get_parameter(local), raw + 1)
                     torch.testing.assert_close(live.get_parameter(local), cold.get_parameter(local))
-            # Published RPC names alias HF inputs; they are not finalized FT records.
+            # The checkpoint API accepts HF gamma even through the published alias.
             published = live.runtime_weight_view()["final_layernorm.gamma"]
             manager.update_tensors({"final_layernorm.gamma": incoming["model.norm.weight"] + 3})
             self.assertIs(published, live.norm.weight)
             torch.testing.assert_close(published, cold.norm.weight + 3)
+            # The existing SHM RPC, unlike update_tensors, receives the
+            # already-finalized gamma. Compare against the exact wire bytes.
+            from multiprocessing import shared_memory
+            from rtp_llm.model_loader.tipc import SharedMemoryIPCHelper
+
+            wire = torch.tensor([0.001, -0.001, 2.25, -0.5], dtype=published.dtype)
+            with_shared = shared_memory.SharedMemory(create=True, size=wire.numel() * wire.element_size())
+            try:
+                desc = SharedMemoryIPCHelper().build_tensor_meta(wire, with_shared).encode()
+                for name in ("model.norm.weight", "final_layernorm.gamma"):
+                    manager.update({"name": name, "method": "shm", "desc": desc})
+                    torch.testing.assert_close(published, wire, rtol=0, atol=0)
+            finally:
+                with_shared.close()
+                with_shared.unlink()
 
     def test_classifier_and_vocab_handler_own_complete_sources(self):
         from dataclasses import replace

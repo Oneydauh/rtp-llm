@@ -283,6 +283,30 @@ class StoreTest(unittest.TestCase):
         self.assertFalse(os.path.exists(table.name))
         self.assertFalse(os.path.exists(lock))
 
+    def test_scoped_table_follows_live_slots_and_rebuilt_inode(self):
+        with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as table:
+            table.write(b"old")
+        path, lock = table.name, table.name + ".lock"
+        for slot in ("gpu0/target", "gpu1/target"):
+            self._publish(slot, "model", 0)
+            generation = store.attach_slot(self.name, slot, "model").generation
+            self.assertTrue(store.retain_host_file(self.name, path, lock,
+                            slot_key=slot, generation=generation))
+        os.unlink(path)
+        with open(path, "wb") as rebuilt:
+            rebuilt.write(b"new")
+        self.assertTrue(store.retain_host_file(self.name, path, lock,
+                        slot_key=slot, generation=generation))
+        with open(path, "rb") as rebuilt:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(rebuilt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._publish(slot, "new-model", 0)
+        self.assertFalse(store.retain_host_file(self.name, path, lock,
+                         slot_key=slot, generation=generation))
+        self.assertTrue(os.path.isfile(path))
+        store.drop_slot(self.name, "gpu0/target")
+        self.assertFalse(os.path.exists(path))
+
     def test_drop_all_leaves_a_table_whose_creation_lock_is_held(self):
         # An engine holding the creation lock is building or releasing the table itself.
         with tempfile.NamedTemporaryFile(dir="/dev/shm", delete=False) as table:

@@ -1060,6 +1060,9 @@ class MixedResidentWeightsTest(_ResidentStoreTest):
         manager.move_to_vmm(weights)
         before = len(os.listdir("/proc/self/fd"))
         calls = []
+        with tempfile.NamedTemporaryFile(dir="/dev/shm") as table:
+            manager.retain_host_file(table.name, table.name + ".lock")
+            self.assertNotIn(table.name, store.list_store(self.name).retained_file_sizes)
 
         def exporting(real):
             def export_fd(allocation):
@@ -1077,6 +1080,7 @@ class MixedResidentWeightsTest(_ResidentStoreTest):
                 manager.finalize()  # does not raise: the start goes on unpublished
         self.assertIn("not published", "\n".join(logs.output))
         self.assertFalse(manager._published)
+        self.assertNotIn(table.name, store.list_store(self.name).retained_file_sizes)
         self.assertIsNone(self._listed())
         self.assertEqual(len(os.listdir("/proc/self/fd")), before)
         del weights

@@ -32,6 +32,8 @@ class SmoothOmniTest(unittest.TestCase):
                     w if method == "omni_quant" else w.t()
                 ).contiguous()
                 tensors[name + ".scales"] = torch.arange(1, w.size(0) + 1).float()
+                if method == "omni_quant":
+                    tensors[name + ".bias"] = torch.full((w.size(0),), -9.0)
             with tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "weights.safetensors")
                 save_file(tensors, path)
@@ -39,6 +41,11 @@ class SmoothOmniTest(unittest.TestCase):
                     for name in f.keys():
                         view = f.get_slice(name)
                         plan = layer.checkpoint_read_spec(name, tuple(view.get_shape()))
+                        if name.endswith(".bias"):
+                            self.assertFalse(plan.load)
+                            # Direct delivery without ReadSpec must agree too.
+                            layer.load_weights({name: f.get_tensor(name)})
+                            continue
                         layer.load_weights(
                             {
                                 name: (

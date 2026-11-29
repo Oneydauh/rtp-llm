@@ -15,7 +15,7 @@ from rtp_llm.models_py.new_models.deepseek_v4.load_geometry import (
 from rtp_llm.models_py.new_models.deepseek_v41.backbone import runtime_backbone_class
 
 
-def vision_router_layers(checkpoint_path):
+def vision_router_layers(checkpoint_path, *, draft=False):
     """Inspect checkpoint names only; never eagerly materialize model weights."""
     root = Path(checkpoint_path)
     names = set()
@@ -55,7 +55,9 @@ def vision_router_layers(checkpoint_path):
                 r"rank_\d+_\d+_\d+\.layers\.(\d+)\.v4\.router\.bias_vl", name
             )
             if ft:
-                result["layers"].append(int(ft[1]))
+                # Rank-local exports use layers.N for both roles. The
+                # importer reconstructs mtp.N when serving a draft archive.
+                result["mtp" if draft else "layers"].append(int(ft[1]))
     return {prefix: tuple(sorted(set(ids))) for prefix, ids in result.items()}
 
 
@@ -138,7 +140,9 @@ class OwnedV41Mixin:
         args.n_shared_experts = int(model_config.n_shared_experts)
         args.moe_inter_dim = int(model_config.moe_inter_size)
         if getattr(load_config, "resident_construction", None) is None:
-            args.vision_router_bias_layers = vision_router_layers(model_config.ckpt_path)
+            args.vision_router_bias_layers = vision_router_layers(
+                model_config.ckpt_path, draft=model_config.model_type.endswith(("_mtp", "_dspark"))
+            )
         else:
             args.vision_router_bias_layers = {
                 key: tuple(load_config.resident_construction[key]) for key in ("layers", "mtp")
@@ -172,6 +176,12 @@ class OwnedV41Mixin:
 
     def checkpoint_weight_name_filter(self):
         return self.v4.checkpoint_weight_name_filter()
+
+    @staticmethod
+    def is_fixed_host_checkpoint_key(key):
+        # Engram attaches after the ordinary backbone is loaded. Its table
+        # owners therefore do not yet appear in named_modules() during planning.
+        return re.fullmatch(r"layers\.\d+\.engram\.embed\.(weight|scale)", key) is not None
 
     def load_weights(self, weights):
         items = weights.items() if isinstance(weights, dict) else weights

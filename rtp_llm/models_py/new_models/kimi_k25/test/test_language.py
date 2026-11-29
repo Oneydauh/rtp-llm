@@ -208,6 +208,18 @@ def reference_forward(weights, hidden):
 
 
 class KimiLanguageTest(unittest.TestCase):
+    def test_flat_text_config_loads_language_checkpoint(self):
+        data = {"language_model." + name: value for name, value in language_weights().items()}
+        flat = config()
+        flat.update(flat.pop("text_config"))
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint(root, flat, data)
+            cfg = KimiK25._create_config(root)
+            cfg.model_type = "kimi_k25"
+            cfg.attn_config.kernel_tokens_per_block = 64
+            model = NewModelLoader(cfg, load_config(), model_path=root).load()
+            torch.testing.assert_close(model.embed_tokens.weight, data["language_model.model.embed_tokens.weight"])
+
     def test_declared_classifier_outside_language_module(self):
         from dataclasses import replace
         from rtp_llm.models_py.downstream_heads import handler_weight_mappings

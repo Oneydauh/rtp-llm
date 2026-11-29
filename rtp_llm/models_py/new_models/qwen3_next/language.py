@@ -75,6 +75,15 @@ def split_q_gate(ts: List[torch.Tensor], head_num: int, part: int):
 class _CheckpointGammaOffset:
     """HF gamma is zero-centered. Finalized FT/resident parameters are not."""
 
+    def prepare_wire_weight_updates(self, weights):
+        # The existing UpdateWeights RPC carries a finalized gamma. Do not
+        # subtract/re-add one: that round trip changes BF16 values near zero.
+        from rtp_llm.models_py.runtime_weight_update import TensorUpdate
+
+        if set(weights) != {"weight"}:
+            raise ValueError("Expected only a finalized gamma for norm update")
+        return [TensorUpdate("weight", self.weight, weights["weight"])]
+
     def load_weights(self, weights):
         # The online checkpoint transaction also calls the leaf loader on
         # private staging storage. Never mutate the reader or RPC input.

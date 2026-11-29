@@ -1771,7 +1771,7 @@ class NewModelLoader:
                         )
                         return False
             return True
-        except (AttributeError, OSError, RuntimeError):
+        except (AttributeError, OSError, RuntimeError, TypeError):
             return False
 
     @staticmethod
@@ -1864,14 +1864,17 @@ class NewModelLoader:
         return model_bytes + 3 * max(max_shard_bytes, bbuf_bytes)
 
     def _fixed_host_key_filter(self, model):
+        deferred = getattr(model, "is_fixed_host_checkpoint_key", None)
         prefixes = tuple(
             name + "." if name else ""
             for name, module in model.named_modules()
             if isinstance(module, FixedHostCheckpointStorage)
         )
+        if prefixes and deferred is not None:
+            return lambda key: deferred(key) or self._mapped_checkpoint_name(model, key).startswith(prefixes)
         if prefixes:
             return lambda key: self._mapped_checkpoint_name(model, key).startswith(prefixes)
-        return None
+        return deferred
 
     def _fastsafetensors_prerequisite_reason(
         self,

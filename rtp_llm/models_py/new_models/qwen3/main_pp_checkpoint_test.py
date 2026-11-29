@@ -86,6 +86,17 @@ class MainPPCheckpointTest(unittest.TestCase):
             get_ffn_tp_rank=lambda: rank,
         )
 
+    def test_rejects_weight_partition_disagreeing_with_runtime(self):
+        for part in ("attn_tp", "ffn_tp"):
+            with self.subTest(part=part), self.assertRaisesRegex(
+                ValueError, part + " partition does not match NewLoaderConfig"
+            ):
+                NewLoaderConfig(
+                    device="cpu", tp_size=2, tp_rank=1,
+                    parallelism_config=self.stage_parallel(0, tp=2, rank=1),
+                    **{part + "_size": 1, part + "_rank": 0},
+                )
+
     def test_tail_warmup_preserves_all_upstream_capture_slots(self):
         config = model_config()
         config.capture_aux_hidden_layer_ids = [0, 1]

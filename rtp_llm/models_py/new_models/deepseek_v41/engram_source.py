@@ -74,9 +74,12 @@ class EngramSource:
                         key = self.prefix + name
                         view = meta.get_slice(key)
                         shape, tag, _ = specs[name]
+                        # The embedding kernel consumes the exponent bytes
+                        # directly; older tables may label them as U8.
+                        tags = (tag, "U8") if name == "embed.scale" and tag == "F8_E8M0" else (tag,)
                         if (
                             tuple(view.get_shape()) != tuple(shape)
-                            or view.get_dtype() != tag
+                            or view.get_dtype() not in tags
                         ):
                             raise ValueError(
                                 f"Invalid Engram checkpoint layout for {key}"
@@ -93,6 +96,19 @@ class EngramSource:
             _, _, size, ns = self.stamps[path]
             parts.extend((str(path.resolve()), str(size), str(ns)))
         return "|".join(parts)
+
+    def resident_identity(self):
+        # The small device tensors may live in different shards. A recovered
+        # host table must belong to the same checkpoint generation as those.
+        return json.dumps([
+            self.cache_identity(),
+            [(name, str(self.paths[name]), self.stamps[self.paths[name]])
+             for name in sorted(self.paths)],
+        ], separators=(",", ":"))
+
+    def validate_resident_identity(self, recorded):
+        if self.resident_identity() != recorded:
+            raise RuntimeError("Engram checkpoint identity changed; cannot rebuild resident host table")
 
     @contextmanager
     def _open(self, name):
@@ -142,7 +158,10 @@ class EngramSource:
                 with safe_open(
                     f"/proc/self/fd/{fd}", framework="pt", device="cpu"
                 ) as source:
-                    return source.get_tensor(self.prefix + name)
+                    value = source.get_tensor(self.prefix + name)
+                    if name == "embed.scale" and value.dtype == torch.uint8:
+                        return value.view(self.specs[name][2])
+                    return value
 
             shape, _, dtype = self.specs[name]
             output = torch.empty(shape, dtype=dtype, device="cpu")

@@ -2,6 +2,7 @@ import unittest
 
 import grpc
 
+from rtp_llm.RL.rl_inference_client import AsyncRpcInferenceClient
 from rtp_llm.config.server_config import ServerConfig
 from rtp_llm.cpp.model_rpc.proto import model_rpc_service_pb2 as pb
 from rtp_llm.cpp.model_rpc.proto import model_rpc_service_pb2_grpc as rpc
@@ -17,6 +18,10 @@ class Rank(rpc.RpcServiceServicer):
 
     async def call(self, phase, request, ctx):
         self.state[self.rank].append(phase)
+        if self.rank == 1 and phase == "update" and self.fail == "lost_reply":
+            await ctx.abort(grpc.StatusCode.UNAVAILABLE, "reply lost after commit")
+        if self.rank == 1 and phase == "update" and self.fail == "busy_once" and self.state[1].count(phase) == 1:
+            await ctx.abort(grpc.StatusCode.ABORTED, "Weight update busy; retry after every rank is idle")
         if self.rank == 1 and phase == self.fail:
             await ctx.abort(grpc.StatusCode.FAILED_PRECONDITION, phase)
         if phase == "update" and (
@@ -42,6 +47,44 @@ class Rank(rpc.RpcServiceServicer):
 
 
 class UpdateBarrierTest(unittest.IsolatedAsyncioTestCase):
+    async def test_partial_update_fences_restart_and_retries_only_the_rejected_rank(self):
+        calls = [[], []]
+        servers, members, ranks = [], [], []
+        try:
+            for rank in range(2):
+                server = grpc.aio.server()
+                ranks.append(Rank(calls, rank, "update"))
+                rpc.add_RpcServiceServicer_to_server(ranks[-1], server)
+                port = server.add_insecure_port("127.0.0.1:0")
+                await server.start()
+                servers.append(server)
+                members.append(f"127.0.0.1:{port}")
+            client = AsyncRpcInferenceClient(members)
+            await client.pause_servers()
+            request = ("norm", "abcd", "cuda_ipc")
+            self.assertEqual(await client.update_weights(*request), dict(zip(members, (True, False))))
+            for address in (None, members[0]):
+                with self.assertRaisesRegex(RuntimeError, "Cannot restart"):
+                    await client.restart_servers(address)
+            with self.assertRaisesRegex(RuntimeError, "Previous weight update"):
+                await client.update_weights("other", "abcd", "cuda_ipc")
+            ranks[1].fail = None
+            self.assertTrue(all((await client.update_weights(*request)).values()))
+            self.assertTrue(all((await client.restart_servers()).values()))
+            self.assertEqual(calls, [["pause", "update", "restart"], ["pause", "update", "update", "restart"]])
+            # A lost reply is not proof of rejection. No retry, no restart.
+            await client.pause_servers()
+            ranks[1].fail = "lost_reply"
+            self.assertFalse(all((await client.update_weights(*request)).values()))
+            calls_at_failure = [list(history) for history in calls]
+            self.assertFalse(all((await client.update_weights(*request)).values()))
+            with self.assertRaisesRegex(RuntimeError, "Cannot restart"):
+                await client.restart_servers()
+            self.assertEqual(calls, calls_at_failure)
+        finally:
+            for server in servers:
+                await server.stop(0)
+
     def test_server_port_layout(self):
         config = ServerConfig()
         config.worker_info_port_num = 13
@@ -53,6 +96,7 @@ class UpdateBarrierTest(unittest.IsolatedAsyncioTestCase):
     async def test_all_ranks_and_failure_barriers(self):
         for failure, phases in (
             (None, ["pause", "update", "restart"]),
+            ("busy_once", ["pause", "update", "restart"]),
             ("pause", ["pause"]),
             ("update", ["pause", "update"]),
             ("restart", ["pause", "update", "restart"]),
@@ -71,12 +115,12 @@ class UpdateBarrierTest(unittest.IsolatedAsyncioTestCase):
                         servers.append(server)
                         members.append(f"127.0.0.1:{port}")
                     op = paused_weight_update(members, "norm", "abcd", 10)
-                    if failure is None:
+                    if failure is None or failure == "busy_once":
                         await op
                     else:
                         with self.assertRaisesRegex(RuntimeError, failure):
                             await op
-                    self.assertEqual(state, [phases, phases])
+                    self.assertEqual(state, [phases, ["pause", "update", "update", "restart"] if failure == "busy_once" else phases])
                 finally:
                     for server in servers:
                         await server.stop(0)

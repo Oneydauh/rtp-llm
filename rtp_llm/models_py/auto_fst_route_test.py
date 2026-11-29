@@ -425,6 +425,16 @@ class DefaultFstRouteTest(_CheckpointCase):
             ):
                 _select(_loader(self.root))
 
+    def test_optional_gds_registration_signature_does_not_disable_fst(self):
+        # A mismatched optional cuFile registration API only disables GDS.
+        cpp = SimpleNamespace(load_nvidia_functions=lambda: None,
+                              is_cufile_found=lambda: True, init_gds=lambda: 0,
+                              gds_file_handle=lambda path: None)
+        with patch.dict(sys.modules, {"fastsafetensors": SimpleNamespace(cpp=cpp)}), patch.object(
+            NewModelLoader, "_cuda_local_gds_prerequisites_available", return_value=True
+        ):
+            self.assertFalse(NewModelLoader._cuda_cufile_available([__file__]))
+
     def test_default_accelerators_enter_real_preflight(self):
         for backend, machine in (
             ("Cuda", "x86_64"),

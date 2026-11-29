@@ -128,7 +128,7 @@ class NewLoaderWeightManager:
             self._lock.release()
 
     @torch.inference_mode()
-    def update_tensors(self, weights: dict[str, torch.Tensor]) -> None:
+    def update_tensors(self, weights: dict[str, torch.Tensor], *, _wire_layout=False) -> None:
         self._ensure_writable()
         if not isinstance(weights, dict) or not weights:
             raise ValueError("Online updates require a non-empty tensor mapping")
@@ -326,11 +326,13 @@ class NewLoaderWeightManager:
                     prepare_child = getattr(
                         parent, "prepare_child_weight_updates", None
                     )
-                    leaf_updates = (
-                        prepare_child(module, incoming)
-                        if prepare_child is not None
-                        else module.prepare_weight_updates(incoming)
-                    )
+                    prepare_wire = getattr(module, "prepare_wire_weight_updates", None) if _wire_layout else None
+                    if prepare_wire is not None:
+                        leaf_updates = prepare_wire(incoming)
+                    elif prepare_child is not None:
+                        leaf_updates = prepare_child(module, incoming)
+                    else:
+                        leaf_updates = module.prepare_weight_updates(incoming)
                 if not leaf_updates:
                     raise RuntimeError(
                         "Checkpoint conversion produced no runtime updates"
@@ -457,4 +459,4 @@ class NewLoaderWeightManager:
             )
         ):
             tensor = tensor.t()
-        self.update_tensors({name: tensor})
+        self.update_tensors({name: tensor}, _wire_layout=True)

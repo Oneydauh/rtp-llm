@@ -83,6 +83,25 @@ class _Fixture(unittest.TestCase):
 
 
 class CPUCheckpointBiasTest(_Fixture):
+    def test_hipblas_input_contract_strided_and_empty(self):
+        leaf = _Projections(None, SimpleNamespace(
+            compute_dtype=torch.float16, quant_config=None
+        )).col
+        calls = []
+        def executor(rows):
+            calls.append(rows)
+            return rows.repeat(1, 2)
+        leaf._dense_runtime_executor = executor
+        method = leaf.quant_method
+        leaf._dense_runtime_signature = method._runtime_signature(leaf)
+        base = torch.arange(4 * 128).view(4, 128).half()
+        for rows in (base[:, ::2], base[:, :64], base[:0, :64]):
+            got = method.apply(leaf, rows)
+            torch.testing.assert_close(got, rows.repeat(1, 2))
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(calls[0].is_contiguous())
+        self.assertEqual(calls[1].data_ptr(), base.data_ptr())
+
     def test_scratch_and_fst(self):
         for method in checkpoint_readers("scratch", "fastsafetensors"):
             with self.subTest(method=method):

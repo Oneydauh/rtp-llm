@@ -62,8 +62,9 @@ def _dense_executor_class():
 
 
 def checked_channel_scale(tensor, rows, label):
-    if tensor.dtype != torch.float32:
-        raise TypeError(f"{label} requires FP32 scales, got {tensor.dtype}")
+    if tensor.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+        raise TypeError(f"{label} requires floating channel scales, got {tensor.dtype}")
+    tensor = tensor.float()
     if tuple(tensor.shape) not in ((rows,), (rows, 1)):
         raise ValueError(
             f"{label} expected channel scale [{rows}, 1], got {tensor.shape}"

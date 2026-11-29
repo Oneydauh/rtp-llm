@@ -379,6 +379,8 @@ class ResidentWeights:
         self._attached = False
         self._model_weights: Optional["weakref.ref"] = None
         self._published = False
+        self._pending_host_files: Dict[str, str] = {}
+        self._host_generation: Optional[str] = None
         self._finalized = False
         self._verify_against: Optional[SlotRecord] = None
         # The attached record's initialize_gpu_growth_bytes; 0 on a cold start.
@@ -1244,7 +1246,7 @@ class ResidentWeights:
             if self.verify:
                 self._compare_with_store(manifest)
             try:
-                hold_sock = store.publish_slot(
+                self._host_generation, hold_sock = store.publish_slot_with_generation(
                     self._store_name, self.slot_key, record, fds, hold=True
                 )
             except (OSError, store.StoreError) as error:
@@ -1257,6 +1259,9 @@ class ResidentWeights:
         self._published = True
         self._release_hold()
         self._hold = hold_sock
+        for path, lock in self._pending_host_files.items():
+            self.retain_host_file(path, lock)
+        self._pending_host_files.clear()
         logging.info(
             "published resident weights %s: %.2f GiB in %d allocations",
             self.slot_key,
@@ -1498,8 +1503,18 @@ class ResidentWeights:
             )
 
     def retain_host_file(self, file_path: str, lock_path: str) -> None:
+        # During a cold build the model's mmap already holds LOCK_SH.
+        # Retain only after successful publication, against that generation.
+        generation = self._host_generation if self._published else self._seen_generation
+        if not self._published and not self._attached:
+            self._pending_host_files[file_path] = lock_path
+            return
+
         def retain():
-            if not store.retain_host_file(self._store_name, file_path, lock_path):
+            if not store.retain_host_file(
+                self._store_name, file_path, lock_path,
+                slot_key=self.slot_key, generation=generation,
+            ):
                 logging.warning("resident weight store could not retain %s", file_path)
 
         self._notify(retain, "retain_host_file")

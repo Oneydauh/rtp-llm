@@ -88,7 +88,16 @@ class SmoothOmniLinearMethod(Int8CheckpointLinearMethod):
         )
         return canonical, pieces, transposed
 
+    def _unused_split_bias(self, name):
+        # In the split Omni checkpoint dialect .scales owns both runtime
+        # tensors. Only the fused dialect uses the separate .bias tensor.
+        return self.omni and self.qkv and name in (
+            "q_proj.bias", "k_proj.bias", "v_proj.bias"
+        )
+
     def checkpoint_read_spec(self, layer, name, shape):
+        if self._unused_split_bias(name):
+            return ReadSpec.skip(name, shape)
         canonical, pieces, transposed = self._describe(layer, name)
         if not pieces:
             width = layer.input_size * layer.tp_size
@@ -116,6 +125,8 @@ class SmoothOmniLinearMethod(Int8CheckpointLinearMethod):
 
     def load_weights(self, layer, weights):
         for name, value in weights.items():
+            if self._unused_split_bias(name):
+                continue
             canonical, pieces, transposed = self._describe(layer, name)
             tensor, spec = unwrap_checkpoint_tensor(value)
             if not pieces:

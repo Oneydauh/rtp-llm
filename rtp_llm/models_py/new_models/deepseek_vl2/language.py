@@ -33,7 +33,7 @@ class DeepSeekVLV2ForCausalLM(GqaMoeForCausalLM):
         config = cfg["model_config"]
         path = Path(config.ckpt_path)
         hf = json.loads((path / "config.json").read_text())["language_config"]
-        if hf.get("use_mla", "kv_lora_rank" in hf):
+        if hf.get("use_mla", bool(hf.get("kv_lora_rank"))):
             raise ValueError(
                 "DeepSeek-VL2 Small/Full use MLA; the supported Tiny checkpoint "
                 "uses separate Q/K/V projections"

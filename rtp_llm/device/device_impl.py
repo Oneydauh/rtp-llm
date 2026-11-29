@@ -309,8 +309,10 @@ class GpuImpl(DeviceBase):
             w = torch.squeeze(w).transpose(1, 0).contiguous()
             z = torch.squeeze(z).transpose(1, 0).contiguous()
             s = torch.squeeze(s).transpose(1, 0).contiguous()
+            # Ordinary AWQ and GPTQ v1 keep the existing backend hook ABI.
+            options = {"gptq_v2": True} if gptq_v2 else {}
             p_w, p_z, p_s = self.preprocess_groupwise_weight_params(
-                w, z, s, device, gptq, awq, weight_bits, gptq_v2
+                w, z, s, device, gptq, awq, weight_bits, **options
             )
             processed_weights.append(p_w)
             processed_zeros.append(p_z)

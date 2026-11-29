@@ -138,6 +138,15 @@ class PLECheckpointTest(unittest.TestCase):
                 self.assertTrue(arguments["distributed_reduce"])
                 self.assertEqual(arguments["total_shards"], 128)
 
+    def test_narrow_head_metadata_preserves_values(self):
+        weights = self.weights()
+        name = "ple_embedding.ngram_heads_offsets"
+        weights[name] = weights[name].int()
+        self.write(weights)
+        for method in checkpoint_readers(NewLoaderLoadMethod.SCRATCH, NewLoaderLoadMethod.FASTSAFETENSORS):
+            model = self.loader(load_method=method).load()
+            torch.testing.assert_close(model.ple_embedding.ngram_heads_offsets, weights[name].long())
+
     def test_host_table_ignores_parent_dtype_and_device_apply(self):
         weights = self.weights(dtype=torch.float8_e4m3fn)
         self.write(weights)

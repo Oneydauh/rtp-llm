@@ -192,6 +192,18 @@ class TestQuantMethodDispatch(unittest.TestCase):
             self.assertTrue(is_deep_gemm_e8m0_used(torch.device("cuda:1")))
             device_arch.assert_called_once_with(torch.device("cuda:1"))
 
+    def test_implicit_ue8m0_layout_tracks_current_device(self):
+        with mock.patch.object(torch.version, "hip", None), mock.patch.object(
+            torch.cuda, "is_initialized", return_value=False
+        ), mock.patch.object(
+            torch.cuda, "is_available", side_effect=[False, True, True]
+        ), mock.patch.object(
+            torch.cuda, "get_device_capability", side_effect=[(10, 0), (9, 0)]
+        ):
+            self.assertFalse(is_deep_gemm_e8m0_used())
+            self.assertTrue(is_deep_gemm_e8m0_used())
+            self.assertFalse(is_deep_gemm_e8m0_used())
+
     def test_unquantized_dispatch_does_not_import_fp8_provider(self):
         script = """
 import sys

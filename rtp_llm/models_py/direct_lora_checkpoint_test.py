@@ -81,6 +81,18 @@ class DirectAdapterTest(unittest.TestCase):
         save_file(tensors, str(dest / "adapter_model.safetensors"))
         return str(dest)
 
+    def test_redundant_peft_patterns_preserve_rank_and_scale(self):
+        cfg = Path(self.path) / "adapter_config.json"
+        options = dict(r=1, lora_alpha=2, rank_pattern={"proj": 1}, alpha_pattern={"proj": 2})
+        cfg.write_text(json.dumps(options))
+        self.manager.load("same", self.path)
+        self.manager.merge("same", pause_engine=nullcontext)
+        self.assertTrue(torch.equal(self.model.proj.weight, self.base + self.expected_delta))
+        for field in ("rank_pattern", "alpha_pattern"):
+            cfg.write_text(json.dumps(dict(options, **{field: {"proj": 3}})))
+            with self.assertRaisesRegex(NotImplementedError, field):
+                self.manager.load("different", self.path)
+
     def test_named_checkpoint_cannot_pair_factors_from_different_adapters(self):
         path = Path(self.path) / "adapter_model.safetensors"
         a = torch.tensor([[1.0, 2.0, 3.0]])

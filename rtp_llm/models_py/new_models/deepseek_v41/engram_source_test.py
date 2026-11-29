@@ -3,8 +3,10 @@
 import gc
 import json
 import mmap
+import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -227,7 +229,7 @@ class EngramSourceTest(unittest.TestCase):
             def write(mapping):
                 mapping[:] = bytes(range(len(mapping)))
 
-            def attach(writer):
+            def attach(writer, before=None):
                 runtime_engram._PinnedSharedTable(
                     None,
                     None,
@@ -235,6 +237,7 @@ class EngramSourceTest(unittest.TestCase):
                     "cuda:0",
                     table_shape=(2, 32),
                     load_into=writer,
+                    before_rebuild=before,
                 )
 
             class ReachedAttach(Exception):
@@ -255,6 +258,38 @@ class EngramSourceTest(unittest.TestCase):
                     attach(lambda mapping: self.fail("warm cache re-read"))
                 (data,) = [p for p in root.iterdir() if "." not in p.name]
                 self.assertEqual(data.read_bytes(), bytes(range(66)))
+                data.unlink()
+                calls = []
+
+                def recover(_):
+                    with self.assertRaises(ReachedAttach):
+                        attach(write, lambda: calls.append(1))
+
+                with ThreadPoolExecutor(2) as workers:
+                    list(workers.map(recover, range(2)))
+                self.assertEqual(calls, [1])
+                self.assertEqual(data.read_bytes(), bytes(range(66)))
+
+    def test_resident_generation_rejects_replaced_shard_with_same_size_and_mtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            self.fixture(root)
+            specs = {"embed.weight": ((8, 32), "F8_E4M3", torch.float8_e4m3fn)}
+            specs["embed.scale"] = ((8, 1), "F8_E8M0", torch.float8_e8m0fnu)
+            def source():
+                return EngramSource(root, 1, specs, "scratch")
+            initial = source()
+            record = initial.resident_identity()
+            source().validate_resident_identity(record)
+            shard = root / "layer-1.safetensors"
+            stamp = shard.stat()
+            replacement = root / "replacement"
+            replacement.write_bytes(shard.read_bytes())
+            os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            replacement.replace(shard)
+            self.assertEqual(initial.cache_identity(), source().cache_identity())
+            with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                source().validate_resident_identity(record)
 
     def test_native_owned_values_equal_main_after_close_and_allocator_churn(self):
         import fastsafetensors.cpp as native
@@ -307,13 +342,42 @@ class EngramSourceTest(unittest.TestCase):
     def test_missing_scale_or_incorrect_scale_format_not_silently_used(self):
         for modify in (
             lambda t: t.pop("embed.scale"),
-            lambda t: t.update({"embed.scale": t["embed.scale"].view(torch.uint8)}),
+            lambda t: t.update({"embed.scale": t["embed.scale"].float()}),
             lambda t: t.update({"wkv.scale": t["wkv.scale"][:2]}),
         ):
             with tempfile.TemporaryDirectory() as folder:
                 self.fixture(Path(folder), bad=modify)
                 with self.assertRaises((ValueError, KeyError)):
                     self.load(folder, 1, "fastsafetensors")
+
+    def test_raw_embedding_scale_bytes_match_runtime_for_both_readers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def raw(t):
+                t["embed.scale"] = torch.tensor([0, 1, 3, 100, 125, 128, 160, 240],
+                                                dtype=torch.uint8).reshape(8, 1)
+            self.fixture(Path(folder), bad=raw)
+            reference = Engram.from_checkpoint(self.cfg, 1, folder, torch.device("cpu"))
+            ids = torch.arange(8)
+            for method in ("scratch", "fastsafetensors"):
+                owner = self.load(folder, 1, method)
+                torch.testing.assert_close(owner.embed_tokens(ids, "cpu"),
+                                           reference.embed_tokens(ids, "cpu"), rtol=0, atol=0)
+
+    def test_mixed_engram_shard_must_not_enter_collective_gpu_staging(self):
+        from rtp_llm.models_py.fst_file_plan import plan_fst_files
+        from rtp_llm.models_py.new_models.deepseek_v41.owner import OwnedV41Mixin
+        class Model(OwnedV41Mixin, torch.nn.Module):
+            def __init__(self):
+                torch.nn.Module.__init__(self)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "mixed.safetensors"
+            save_file({"layers.1.engram.embed.weight": torch.ones(2),
+                       "layers.1.attn.wkv.weight": torch.ones(1)}, path)
+            fixed = NewModelLoader._fixed_host_key_filter(None, Model())
+            self.assertEqual(plan_fst_files([path], root, SimpleNamespace(size=lambda: 1),
+                                            lambda key: ".engram." not in key, fixed),
+                             ([], [path]))
 
     def test_must_receive_resolved_loader_no_implicit_fallback(self):
         with self.assertRaisesRegex(ValueError, "resolved"):

@@ -77,7 +77,7 @@ py_test(
     env = checkpoint_reader_test_env({}),
     srcs = ["main_checkpoint_test.py"],
     data = ["//:rtp_compute_ops", "//:th_transformer_config"],
-    deps = ["//rtp_llm/models_py:checkpoint_reader_test_support", "//rtp_llm/models_py:new_weight_loader"],
+    deps = ["//rtp_llm/model_loader/tipc:tipc", "//rtp_llm/models_py:checkpoint_reader_test_support", "//rtp_llm/models_py:new_weight_loader"],
 )
 
 py_test(

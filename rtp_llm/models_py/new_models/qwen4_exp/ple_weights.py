@@ -294,7 +294,7 @@ class Qwen4PLEHostTable(FixedHostCheckpointStorage, RtpModule):
 
 
 class Qwen4PLEEmbeddingWeights(RtpModule):
-    """Checkpoint-shaped PLE embedding subtree; integer metadata never casts."""
+    """Checkpoint-shaped PLE embedding subtree with int64 runtime metadata."""
 
     def __init__(
         self,
@@ -339,7 +339,18 @@ class Qwen4PLEEmbeddingWeights(RtpModule):
         # A custom owning subtree participates in NewModelLoader's pre-migration
         # completeness pass. It validates the coupled integer metadata/table
         # geometry, rather than waiting for a runtime constructor to notice.
-        super().load_weights(weights)
+        items = weights.items() if isinstance(weights, dict) else weights
+
+        def canonical():
+            for name, value in items:
+                if name in {"layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"}:
+                    value, _ = unwrap_checkpoint_tensor(value)
+                    if value.dtype in (torch.uint8, torch.int8, torch.int16, torch.int32,
+                                       torch.uint16, torch.uint32):
+                        value = value.to(torch.int64)
+                yield name, value
+
+        super().load_weights(canonical())
 
     def checkpoint_read_spec(self, name, shape):
         if name.startswith("ngram_embedding."):

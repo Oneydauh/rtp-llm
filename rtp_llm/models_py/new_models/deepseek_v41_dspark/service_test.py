@@ -73,6 +73,25 @@ def config_and_load(directory, rank, commit):
 
 
 class V41DraftServiceTest(unittest.TestCase):
+    def test_rank_local_ft_router_bias_belongs_to_draft_layer(self):
+        from rtp_llm.models_py.ft_checkpoint import CheckpointTopology, FTCheckpoint
+        from rtp_llm.models_py.new_models.deepseek_v4.ft_checkpoint import _source_values
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, load = config_and_load(directory, 0, False)
+            key = "rank_0_0_0.layers.1.v4.router.bias_vl"
+            bias = torch.arange(4, dtype=torch.float32)
+            save_file({key: bias}, str(root / "ft.safetensors"))
+            (root / "model.safetensors.index.json").write_text(json.dumps({
+                "is_ft_style_weight": True, "weight_map": {key: "ft.safetensors"},
+                "__env__params__": {"TP_SIZE": 1, "EP_SIZE": 1},
+            }))
+            model = DeepSeekV41DSparkForCausalLM(config, load)
+            ft = FTCheckpoint.open(directory, CheckpointTopology())
+            model.load_weights(_source_values(model, ft))
+            torch.testing.assert_close(model.v4.layers[1].ffn.router_bias_vl, bias)
+
     def test_stats_owner_matches_commit_and_decode_roles(self):
         from rtp_llm.models_py.eplb_controller import create_stage_expert_balancer
 

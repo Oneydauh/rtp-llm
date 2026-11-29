@@ -1,5 +1,7 @@
 """Owned V4.1 Engram weights, reusing the current-main hashing/gating runtime."""
 
+import json
+
 import torch
 from torch import nn
 
@@ -215,8 +217,7 @@ class OwnedEngram(Engram, RtpModule):
                 model.wkv.scale.dtype,
             ),
         }
-        # Header validation and tensor reads belong to cold builders only. On a
-        # hit use the retained host table and the four small resident GPU views.
+        # An intact resident hit requires neither checkpoint headers nor data.
         from rtp_llm.resident_weights import resident_init_scalar, resident_init_tensors
         source = None
 
@@ -236,9 +237,18 @@ class OwnedEngram(Engram, RtpModule):
             # Main's flock winner alone reads/stages the host table on a miss.
             # Attaching ranks bind the resulting pages, never allocating or
             # reading their own ~94 GiB copy.
-            identity = resident_init_scalar(
-                resident_weights, group + ".host", lambda: checkpoint().cache_identity()
+            record = resident_init_scalar(
+                resident_weights, group + ".host", lambda: checkpoint().resident_identity()
             )
+            # Keep the host table's physical key identical to the non-resident
+            # runtime: it is a ~94 GiB file, not a second resident-only copy.
+            identity = json.loads(record)[0] if record.startswith("[") else record
+
+            def check_recovery():
+                # Called under the creation lock only on a miss. Old resident
+                # records lack generation stamps and cannot safely be rebuilt.
+                checkpoint().validate_resident_identity(record)
+
             model._pinned = _PinnedSharedTable(
                 None,
                 None,
@@ -251,7 +261,7 @@ class OwnedEngram(Engram, RtpModule):
                     else None
                 ),
                 table_shape=model.embed.shape,
-                require_existing=resident_weights is not None and source is None,
+                before_rebuild=check_recovery if resident_weights is not None and source is None else None,
                 resident_manager=getattr(resident_weights, "manager", None),
             )
             pair = model._pinned.weight, model._pinned.scales.view(torch.float8_e8m0fnu)
