@@ -32,6 +32,19 @@ from rtp_llm.models_py.runtime_weight_update import (
 )
 
 
+class _UnquantizedExpertConfigView:
+    """Use the model's topology and limits, but not its dense-layer quantization."""
+
+    __slots__ = ("_model",)
+    quant_config = None
+
+    def __init__(self, model):
+        self._model = model
+
+    def __getattr__(self, name):
+        return getattr(self._model, name)
+
+
 class BaseMoEExperts(RtpModule):
     """Stacked-expert MLP backed by FusedMoeFactory.
 
@@ -1128,15 +1141,15 @@ class BaseMoEExperts(RtpModule):
             MoEConfigAdapter,
         )
 
-        # MoEConfigAdapter.quant_config must be the CONFIG-side QuantizationConfig
-        # (rtp_llm.config.quant_config, exposing is_quanted()/get_method()), which
-        # the strategy resolver and the DeepEP wrapper rely on. self._quant_config
-        # is the models_py runtime QuantizationConfig (only quant_type) used to
-        # pick the expert quant family — passing it here makes the DeepEP
-        # low-latency path crash on quant_config.is_quanted(). Use the model's
-        # config-side quant_config instead.
+        # Some backends consult adapter.quant_config, others read it through
+        # adapter.model_config. Both must describe the weights of *this* expert
+        # bank, without changing the shared config seen by the next layer.
         adapter = MoEConfigAdapter(
-            model_config=self._model_config,
+            model_config=(
+                _UnquantizedExpertConfigView(self._model_config)
+                if self._ignored_by_quant_config
+                else self._model_config
+            ),
             parallelism_config=self._parallelism_config,
             moe_config=self._moe_config,
             quant_config=self._effective_model_quant_config,

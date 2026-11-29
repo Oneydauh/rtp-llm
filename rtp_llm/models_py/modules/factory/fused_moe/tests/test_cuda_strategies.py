@@ -4,16 +4,20 @@ import unittest
 from typing import Any, Optional
 from unittest.mock import MagicMock, patch
 
+import torch
+
 from rtp_llm.config.model_config import ModelConfig
 from rtp_llm.config.quant_config import (
     CompressedW8A8Int8PerChannelQuantConfig,
     Fp8BlockWiseQuantConfig,
     Fp8DynamicPerTensorQuantConfig,
     Fp8PerChannelCompressedQuantConfig,
+    Int8PerTensorQuantConfig,
     MXFp4QuarkQuantConfig,
     W4a8Int4PerChannelQuantConfig,
 )
 from rtp_llm.device.device_type import DeviceType
+from rtp_llm.models_py.layers.moe_experts import BaseMoEExperts
 from rtp_llm.models_py.modules.factory.fused_moe.defs.config_adapter import (
     MoEConfigAdapter,
 )
@@ -42,6 +46,7 @@ from rtp_llm.models_py.modules.factory.fused_moe.impl.rocm.strategy.ep import (
 from rtp_llm.models_py.modules.factory.fused_moe.utils.condition_checker import (
     ConditionChecker,
 )
+from rtp_llm.models_py.quant_methods.base import QuantizationConfig
 from rtp_llm.ops import CPRotateMethod, MoeConfig, ParallelismConfig
 
 
@@ -156,6 +161,68 @@ def create_moe_config_adapter(
         moe_config=moe_config,
         enable_cuda_graph=enable_cuda_graph,
     )
+
+
+class TestExcludedExpertExecution(unittest.TestCase):
+    def test_floating_experts_in_quantized_models_match_unquantized_forward(self):
+        model = create_model_config_without_quant()
+        model.num_layers = 1
+        model.hidden_size = model.moe_inter_size = 128
+        model.expert_num, model.moe_k = 2, 1
+        model.data_type, model.activation_type = "bf16", "SiGLU"
+        x = torch.ones(2, 128, dtype=torch.bfloat16, device="cuda")
+        weights = {
+            f"{i}.{projection}.weight": (i + 1) * torch.eye(128, dtype=x.dtype)
+            for i in range(2)
+            for projection in ("gate_proj", "up_proj", "down_proj")
+        }
+        reference = None
+        for source, ignored in (
+            (None, []),
+            (Int8PerTensorQuantConfig(), []),
+            (Fp8BlockWiseQuantConfig(), ["experts"]),
+            (CompressedW8A8Int8PerChannelQuantConfig(), ["experts"]),
+        ):
+            with self.subTest(source=type(source).__name__):
+                model.quant_config = source
+                quant = (
+                    QuantizationConfig(
+                        source.get_method(), source, ignored_layers=ignored
+                    )
+                    if source is not None
+                    else None
+                )
+                experts = BaseMoEExperts(
+                    num_experts=2,
+                    top_k=1,
+                    hidden_size=128,
+                    moe_intermediate_size=128,
+                    tp_size=1,
+                    tp_rank=0,
+                    ep_size=1,
+                    ep_rank=0,
+                    params_dtype=x.dtype,
+                    model_config=model,
+                    parallelism_config=create_parallelism_config(),
+                    moe_config=create_moe_config(),
+                    quant_config=quant,
+                    layer_idx=0,
+                )
+                experts.load_weights(weights)
+                experts.cuda().process_weights_after_loading()
+                result = experts(
+                    x,
+                    torch.ones(2, 1, device=x.device),
+                    torch.arange(2, dtype=experts.topk_ids_dtype, device=x.device)
+                    .unsqueeze(1),
+                )
+                self.assertIs(model.quant_config, source)
+                if source is None:
+                    self.assertTrue(torch.isfinite(result).all())
+                    self.assertTrue((result[1] > result[0]).all())
+                    reference = result
+                else:
+                    torch.testing.assert_close(result, reference, rtol=0, atol=0)
 
 
 class TestCudaPerChannelFp8Strategy(unittest.TestCase):
