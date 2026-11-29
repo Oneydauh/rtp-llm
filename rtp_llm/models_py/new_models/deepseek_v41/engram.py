@@ -163,8 +163,8 @@ class OwnedEngramProjection(RtpModule):
         return self._executor(value)
 
 
-class OwnedEngram(Engram, RtpModule):
-    """Own the checkpoint, but inherit the serving gate's dispatch for every layout."""
+class OwnedEngram(RtpModule):
+    """Own checkpoint parameters; delegate inference to the serving Engram."""
 
     def __init__(self, config, layer_id, *, checkpoint_path=None):
         RtpModule.__init__(self)
@@ -187,8 +187,12 @@ class OwnedEngram(Engram, RtpModule):
         )
         self.eps = float(config["rms_norm_eps"])
         self.checkpoint_path = checkpoint_path
-        self.embed_tokens = None
+        self._runtime = None
         self._pinned = None
+
+    @property
+    def embed_tokens(self):
+        return None if self._runtime is None else self._runtime.embed_tokens
 
     @classmethod
     def from_checkpoint(cls, config, layer_id, checkpoint_path, device, *, load_method, resident_weights=None):
@@ -289,8 +293,7 @@ class OwnedEngram(Engram, RtpModule):
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse)
-        self.embed_tokens = None
-        self._use_sm100_codegen = False
+        object.__setattr__(self, "_runtime", None)
         return result
 
     def process_weights_after_loading(self):
@@ -301,20 +304,24 @@ class OwnedEngram(Engram, RtpModule):
             raise RuntimeError(
                 "V4.1 Engram requires its shared host source before CUDA execution"
             )
-        self.embed_tokens = HostEngramEmbedding(
-            self.embed.weight, self.embed.scale, pinned=self._pinned
+        self._bind_runtime(
+            HostEngramEmbedding(self.embed.weight, self.embed.scale, pinned=self._pinned)
         )
-        # Keep the SM100 reduction's code-generation contract in the Triton
-        # specialization key. Do not change compiler options for other kernels.
-        self._use_sm100_codegen = False
-        if self.q_weight.is_cuda and torch.version.cuda is not None:
-            from rtp_llm.models_py.new_models.deepseek_v4.cuda_rms import use_native_rms
 
-            self._use_sm100_codegen = use_native_rms(self.q_weight.device)
+    def _bind_runtime(self, embedding):
+        if self.wkv._executor is None:
+            raise RuntimeError("Engram projection must be finalized before binding")
+        # Same constructor and ordinary tensor buffers as Engram.from_checkpoint.
+        # Detach shares storage. Only the owner participates in weight traversal.
+        runtime = Engram(
+            self.layout, self.layer_hash_index, embedding, self.wkv._executor,
+            self.q_weight.detach(), self.k_weight.detach(), self.eps,
+        )
+        object.__setattr__(self, "_runtime", runtime)
 
     def forward(self, hidden, hash_ids, token_mask=None):
-        if self.embed_tokens is None:
+        if self._runtime is None:
             raise RuntimeError(
                 "Engram host lookup must be finalized after checkpoint loading"
             )
-        return super().forward(hidden, hash_ids, token_mask)
+        return self._runtime(hidden, hash_ids, token_mask)

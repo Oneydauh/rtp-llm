@@ -24,7 +24,7 @@ class EngramViewTest(unittest.TestCase):
         torch.cuda.is_available() and torch.version.hip is None, "requires NVIDIA CUDA"
     )
     @torch.inference_mode()
-    def test_gate_with_explicit_compiler_options_preserves_reference_output(self):
+    def test_inplace_gate_preserves_reference_output(self):
         if torch.cuda.get_device_capability()[0] < 8:
             self.skipTest("requires native BF16")
         rng = torch.Generator(device="cuda").manual_seed(954)
@@ -40,7 +40,6 @@ class EngramViewTest(unittest.TestCase):
                 target = h.clone()
                 actual = gated_engram_residual(
                     target, kv, q, k, 1e-20, mask, out=target,
-                    use_sm100_codegen=True,
                 )
                 self.assertEqual(actual.data_ptr(), target.data_ptr())
                 self.assertTrue(torch.equal(expected, actual))
@@ -80,9 +79,17 @@ class EngramViewTest(unittest.TestCase):
         ids = torch.arange(len(kv), device="cuda")
         mask = ids % 7 != 0
         # Isolate the gate: both owners receive exactly the same projected KV.
-        owner.embed_tokens = lambda indices, device: kv.unsqueeze(1)
+        embedding = lambda indices, device: kv.unsqueeze(1)
         projection = torch.nn.Identity()
         object.__setattr__(owner.wkv, "_executor", projection)
+        owner._bind_runtime(embedding)
+        self.assertIs(type(owner._runtime), Engram)
+        self.assertIs(owner._runtime.wkv, projection)
+        for name in ("q_weight", "k_weight"):
+            bound = getattr(owner._runtime, name)
+            self.assertIs(type(bound), torch.Tensor)
+            self.assertEqual(bound.data_ptr(), getattr(owner, name).data_ptr())
+        self.assertNotIn("_runtime", dict(owner.named_children()))
         baseline = Engram(
             owner.layout,
             0,

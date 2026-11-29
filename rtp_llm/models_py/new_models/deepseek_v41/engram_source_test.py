@@ -180,6 +180,33 @@ class EngramSourceTest(unittest.TestCase):
             self.cfg, layer, folder, "cpu", load_method=method
         )
 
+    @torch.inference_mode()
+    def test_both_readers_bind_the_serving_engram_without_duplicate_weights(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.fixture(Path(folder))
+            hidden = (torch.arange(192).reshape(3, 2, 32) % 13).bfloat16()
+            ids = torch.tensor([[0], [7], [-1]])
+            mask = torch.tensor([True, True, False])
+            for layer in (1, 14):
+                ref = Engram.from_checkpoint(self.cfg, layer, folder, "cpu")
+                for method in ("scratch", "fastsafetensors"):
+                    with self.subTest(layer=layer, method=method):
+                        owner = self.load(folder, layer, method)
+                        self.assertIs(type(owner._runtime), type(ref))
+                        self.assertEqual(len(list(owner.named_parameters())), 6)
+                        for name in ("q_weight", "k_weight"):
+                            buf = getattr(owner._runtime, name)
+                            self.assertIs(type(buf), type(getattr(ref, name)))
+                            self.assertEqual(buf.data_ptr(), getattr(owner, name).data_ptr())
+                        for m in (None, mask):
+                            self.assertTrue(torch.equal(owner(hidden, ids, m), ref(hidden, ids, m)))
+                        owner.to("cpu")
+                        with self.assertRaisesRegex(RuntimeError, "finalized"):
+                            owner(hidden, ids)
+                        owner.wkv.process_weights_after_loading()
+                        owner.process_weights_after_loading()
+                        self.assertTrue(torch.equal(owner(hidden, ids), ref(hidden, ids)))
+
     def test_native_fills_final_shared_mapping_without_an_owned_table(self):
         specs = {
             "embed.weight": ((8, 32), "F8_E4M3", torch.float8_e4m3fn),
