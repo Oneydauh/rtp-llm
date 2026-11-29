@@ -746,6 +746,251 @@ def _engram_inject_supported(hidden, q_weight, k_weight, token_mask, *, dense=Tr
     )
 
 
+_ENGRAM_CODEGEN_DUMPED: set[tuple[int, int, bool, str]] = set()
+_ENGRAM_CODEGEN_ENV_ALLOWLIST = (
+    "TRITON_CACHE_DIR",
+    "TRITON_HOME",
+    "TRITON_PTXAS_PATH",
+    "TRITON_PTXAS_BLACKWELL_PATH",
+    "TRITON_LIBDEVICE_PATH",
+    "TRITON_DEFAULT_FP_FUSION",
+    "TRITON_F32_DEFAULT",
+    "TRITON_OVERRIDE_ARCH",
+    "TRITON_DEBUG",
+    "TRITON_DISABLE_LINE_INFO",
+    "TRITON_ALWAYS_COMPILE",
+    "DISABLE_PTXAS_OPT",
+    "PTXAS_OPTIONS",
+    "LLVM_EXTRACT_DI_LOCAL_VARIABLES",
+    "CUDA_HOME",
+    "CUDA_PATH",
+    "REMOTE_JIT_DIR",
+)
+
+
+def _elf_code_sections(blob):
+    import struct
+
+    if not isinstance(blob, bytes) or len(blob) < 64 or blob[:6] != b"\x7fELF\x02\x01":
+        return {}
+    shoff = struct.unpack_from("<Q", blob, 40)[0]
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", blob, 58)
+    if shentsize < 64 or shstrndx >= shnum or shoff + shentsize * shnum > len(blob):
+        return {}
+
+    def entry(i):
+        return struct.unpack_from("<IIQQQQ", blob, shoff + shentsize * i)
+
+    _, _, _, _, str_off, str_sz = entry(shstrndx)
+    names = blob[str_off : str_off + str_sz]
+    out = {}
+    for i in range(shnum):
+        name_off, sh_type, _, _, off, size = entry(i)
+        end = names.find(b"\0", name_off)
+        if end < name_off or not size or sh_type == 8 or off + size > len(blob):
+            continue
+        name = names[name_off:end]
+        if name.startswith((b".text.", b".nv.constant", b".nv.merc.")):
+            out[name.decode("ascii", errors="replace")] = {
+                "sha256": hashlib.sha256(blob[off : off + size]).hexdigest(),
+                "bytes": size,
+            }
+    return out
+
+
+def _probe_tool(path):
+    import subprocess
+
+    if not path or not os.path.exists(path):
+        return {"path": path, "exists": False}
+    info = {"path": path, "exists": True}
+    try:
+        info["sha256"] = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        pass
+    try:
+        out = subprocess.check_output(
+            [path, "--version"], stderr=subprocess.STDOUT, text=True, timeout=5
+        ).strip()
+        info["version_lines"] = out.splitlines()
+    except Exception as exc:
+        info["version_error"] = repr(exc)
+    return info
+
+
+def _json_safe(value):
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(v) for v in value]
+    if hasattr(value, "_asdict"):
+        return _json_safe(value._asdict())
+    if hasattr(value, "__dict__"):
+        return _json_safe(value.__dict__)
+    return str(value)
+
+
+def _maybe_dump_engram_codegen(
+    compiled, kernel, values, *, has_mask: bool, eps: float, grid: tuple[int, int]
+) -> None:
+    dump_dir = os.environ.get("RTP_V41_ENGRAM_CODEGEN_DUMP_DIR", "").strip()
+    if not dump_dir:
+        return
+    try:
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        dev = values[0].device.index if values[0].is_cuda else -1
+        phase = "live" if values[0].shape[0] > 16 else "warmup"
+        dedup_key = (os.getpid(), int(dev), bool(has_mask), phase)
+        if dedup_key in _ENGRAM_CODEGEN_DUMPED:
+            return
+        _ENGRAM_CODEGEN_DUMPED.add(dedup_key)
+
+        import triton
+
+        knobs = getattr(triton, "knobs", None)
+        asm = getattr(compiled, "asm", {}) or {}
+        asm_digests = {}
+        for k, v in asm.items():
+            raw = v.encode("utf-8") if isinstance(v, str) else v
+            if isinstance(raw, bytes):
+                asm_digests[k] = {
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    "bytes": len(raw),
+                }
+        meta_obj = getattr(compiled, "metadata", None)
+        meta_dict = (
+            _json_safe(meta_obj._asdict())
+            if hasattr(meta_obj, "_asdict")
+            else _json_safe(meta_obj)
+        )
+
+        knobs_info = {}
+        ptxas_probes = {}
+        if knobs is not None:
+            for group, attr in (
+                ("compilation", "disable_line_info"),
+                ("compilation", "always_compile"),
+                ("compilation", "instrumentation_mode"),
+                ("compilation", "dump_ir_extract_di_local_variables"),
+                ("nvidia", "disable_ptxas_opt"),
+                ("nvidia", "ptxas_options"),
+                ("nvidia", "libdevice_path"),
+                ("nvidia", "mock_ptx_version"),
+                ("language", "default_fp_fusion"),
+                ("language", "fp32_default"),
+                ("runtime", "override_arch"),
+                ("runtime", "debug"),
+                ("cache", "dir"),
+            ):
+                g = getattr(knobs, group, None)
+                if g is not None and hasattr(g, attr):
+                    try:
+                        knobs_info[f"{group}.{attr}"] = _json_safe(getattr(g, attr))
+                    except Exception as exc:
+                        knobs_info[f"{group}.{attr}"] = f"<err:{exc}>"
+            nv = getattr(knobs, "nvidia", None)
+            if nv is not None:
+                for tool_attr in ("ptxas_blackwell", "ptxas"):
+                    try:
+                        tool = getattr(nv, tool_attr)
+                        ptxas_probes[tool_attr] = {
+                            "reported_version": getattr(tool, "version", None),
+                            **_probe_tool(getattr(tool, "path", None)),
+                        }
+                    except Exception as exc:
+                        ptxas_probes[tool_attr] = {"error": repr(exc)}
+        ptxas_probes["system_cuda_ptxas"] = _probe_tool("/usr/local/cuda/bin/ptxas")
+
+        cache_entries = {}
+        comp_hash = getattr(compiled, "hash", None)
+        cache_dir = knobs_info.get("cache.dir") or os.environ.get("TRITON_CACHE_DIR")
+        if isinstance(cache_dir, str) and os.path.isdir(cache_dir) and comp_hash:
+            croot = Path(cache_dir)
+            for candidate in (croot / str(comp_hash),):
+                if candidate.is_dir():
+                    cache_entries[str(candidate)] = sorted(
+                        (p.name, p.stat().st_size, round(p.stat().st_mtime, 3))
+                        for p in candidate.iterdir()
+                    )
+            if not cache_entries:
+                for p in croot.glob("*/engram_inject_kernel.json"):
+                    cache_entries[str(p.parent)] = sorted(
+                        (c.name, c.stat().st_size, round(c.stat().st_mtime, 3))
+                        for c in p.parent.iterdir()
+                    )
+
+        device_cache_keys = []
+        try:
+            dc = kernel.device_caches.get(dev)
+            if dc is not None:
+                device_cache_keys = [str(k) for k in dc[0].keys()]
+        except Exception:
+            pass
+
+        payload = {
+            "phase": phase,
+            "pid": os.getpid(),
+            "device": dev,
+            "has_mask": has_mask,
+            "grid": list(grid),
+            "eps_hex": float(eps).hex(),
+            "torch_version": str(torch.__version__),
+            "triton_version": str(triton.__version__),
+            "triton_file": str(getattr(triton, "__file__", "")),
+            "capability": (
+                list(torch.cuda.get_device_capability(values[0].device))
+                if values[0].is_cuda
+                else None
+            ),
+            "tf32": bool(torch.backends.cuda.matmul.allow_tf32),
+            "inference_mode": bool(torch.is_inference_mode_enabled()),
+            "grad_enabled": bool(torch.is_grad_enabled()),
+            "compiled_hash": comp_hash,
+            "metadata": meta_dict,
+            "asm_digests": asm_digests,
+            "cubin_sections": _elf_code_sections(asm.get("cubin")),
+            "knobs": knobs_info,
+            "ptxas_probes": ptxas_probes,
+            "env_subset": {
+                k: os.environ.get(k)
+                for k in _ENGRAM_CODEGEN_ENV_ALLOWLIST
+                if k in os.environ
+            },
+            "cache_entries": cache_entries,
+            "device_cache_keys": device_cache_keys,
+            "operands": [
+                {
+                    "type": type(v).__name__,
+                    "dtype": str(v.dtype),
+                    "shape": list(v.shape),
+                    "stride": list(v.stride()),
+                    "offset": int(v.storage_offset()),
+                    "align256": int(v.data_ptr() % 256),
+                }
+                for v in values
+            ],
+        }
+
+        out_root = Path(dump_dir)
+        out_root.mkdir(parents=True, exist_ok=True)
+        stem = f"engram_codegen_{phase}_pid{os.getpid()}_dev{dev}_mask{int(has_mask)}"
+        (out_root / f"{stem}.json").write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        )
+        for ext in ("ttir", "ttgir", "ptx"):
+            text = asm.get(ext)
+            if isinstance(text, str):
+                (out_root / f"{stem}.{ext}").write_text(text)
+        cubin = asm.get("cubin")
+        if has_mask and isinstance(cubin, bytes):
+            (out_root / f"{stem}.cubin").write_bytes(cubin)
+    except Exception:
+        logger.warning("Failed to dump Engram Triton codegen diagnostics", exc_info=True)
+
+
 def gated_engram_residual(
     hidden: torch.Tensor,
     kv: torch.Tensor,
@@ -823,7 +1068,7 @@ def gated_engram_residual(
             else torch.cuda.device(hidden.device)
         )
         with guard:
-            engram_inject_kernel[(hidden.numel() // (4 * 5120), 4)](
+            compiled = engram_inject_kernel[(hidden.numel() // (4 * 5120), 4)](
                 hidden,
                 kv,
                 q_weight,
@@ -836,6 +1081,22 @@ def gated_engram_residual(
                 EPS=eps,
                 BLOCK=8192,
                 enable_fp_fusion=False,
+            )
+        if os.environ.get("RTP_V41_ENGRAM_CODEGEN_DUMP_DIR"):
+            _maybe_dump_engram_codegen(
+                compiled,
+                engram_inject_kernel,
+                (
+                    hidden,
+                    kv,
+                    q_weight,
+                    k_weight,
+                    hidden if token_mask is None else token_mask,
+                    out,
+                ),
+                has_mask=token_mask is not None,
+                eps=eps,
+                grid=(hidden.numel() // (4 * 5120), 4),
             )
         return out
     tokens, copies, dim = hidden.shape

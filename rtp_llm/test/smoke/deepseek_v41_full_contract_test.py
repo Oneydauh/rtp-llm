@@ -33,12 +33,19 @@ class DeepSeekV41FullContractTest(
         self.store_name = f"ci_dsv41_{uuid.uuid4().hex}"
         previous = os.environ.get("RTP_LLM_RESIDENT_STORE")
         os.environ["RTP_LLM_RESIDENT_STORE"] = self.store_name
+        previous_dump = os.environ.get("RTP_V41_ENGRAM_CODEGEN_DUMP_DIR")
+        dump_dir = Path(os.environ.get("TEST_UNDECLARED_OUTPUTS_DIR", ".")) / "engram_codegen"
+        os.environ["RTP_V41_ENGRAM_CODEGEN_DUMP_DIR"] = str(dump_dir)
 
         def restore_store_name():
             if previous is None:
                 os.environ.pop("RTP_LLM_RESIDENT_STORE", None)
             else:
                 os.environ["RTP_LLM_RESIDENT_STORE"] = previous
+            if previous_dump is None:
+                os.environ.pop("RTP_V41_ENGRAM_CODEGEN_DUMP_DIR", None)
+            else:
+                os.environ["RTP_V41_ENGRAM_CODEGEN_DUMP_DIR"] = previous_dump
 
         self.addCleanup(restore_store_name)
         # Keep the store outside both server process trees. It outlives server restarts,
