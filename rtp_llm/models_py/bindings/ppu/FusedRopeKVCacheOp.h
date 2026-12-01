@@ -17,6 +17,8 @@ struct PpuFusedRopeParams: public ParamsBase {
     torch::Tensor prefix_lengths;
     torch::Tensor sequence_lengths;
     torch::Tensor position_ids;
+    torch::Tensor rope_input_lengths;
+    torch::Tensor rope_total_lengths;
     int           max_seq_len       = 0;
     int           max_prefix_length = 0;
 };

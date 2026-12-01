@@ -1073,7 +1073,8 @@ __global__ void add_fusedQKV_bias_transpose_kernel(T* q_no_transpose_buf,
                                                    bool store_q_no_transpose,
                                                    bool store_q,
                                                    bool store_kv,
-                                                   bool store_cache) {
+                                                   bool store_cache,
+                                                   const int* rope_input_lengths) {
     // This kernel add bias to QKV, which has shape [batch_size, seq_len, 3, head_num, size_per_head], and
     // QKV split to 3 split buffer q, k, v and transpose them to [batch_size, head_num, seq_len, size_per_head].
     // For q and k, also apply the rotary embedding.
@@ -1155,7 +1156,7 @@ __global__ void add_fusedQKV_bias_transpose_kernel(T* q_no_transpose_buf,
         position_id = position_ids[token_idx * rope_config.index_factor];
     }
     const int pre_len = cu_seqlens[batch_idx];
-    const int input_len = cu_seqlens[batch_idx + 1] - pre_len;
+    const int input_len = rope_input_lengths ? rope_input_lengths[batch_idx] : (cu_seqlens[batch_idx + 1] - pre_len);
     context_rope<T, Vec_t, ROPE_STYLE>(rope_config,
                                        q,
                                        k,
@@ -1375,7 +1376,8 @@ void invokeAddFusedQKVBiasTranspose(T* q_no_transpose_buf,
                                     const bool store_q,
                                     const bool store_kv,
                                     const bool store_cache,
-                                    cudaStream_t stream) {
+                                    cudaStream_t stream,
+                                    const int* rope_input_lengths) {
     if (use_rope_cache && rope_cache) {
         if (head_num % 8 == 0 && head_num_kv % 4 == 0 && size_per_head == rope_config.dim) {
             ADD_FUSEDQKV_BIAS_TRANSPOSE_NON_INT8_WITH_ROPE_CACHE(8, 4, 4);
@@ -1454,7 +1456,8 @@ void invokeAddFusedQKVBiasTranspose(T* q_no_transpose_buf,
                                                                  store_q_no_transpose,
                                                                  store_q,
                                                                  store_kv,
-                                                                 store_cache);
+                                                                 store_cache,
+                                                                 rope_input_lengths);
                     });
                 });
             });
@@ -1720,6 +1723,8 @@ __global__ void decode_add_fusedQKV_bias_transpose_kernel(T* q_buf,
 
     int position_id = position_ids[token_idx * rope_config.index_factor];
     int sequence_length = sequence_lengths[token_idx];
+    // History excludes the current token; seq_len=1 is only Q's layout.
+    const int rope_seq_len = ROPE_STYLE == RopeStyle::DynamicNTK ? sequence_length + 1 : seq_len;
 
     if (bidy < head_num) {
         const int head_idx = bidy;
@@ -1733,7 +1738,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_kernel(T* q_buf,
             q = add(q, q_bias);
         }
 
-        apply_rope<T, Vec_t, ROPE_STYLE>(rope_config, q, reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+        apply_rope<T, Vec_t, ROPE_STYLE>(rope_config, q, reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
         if (use_logn_attn) {
             logn_attention(q, seq_idx, rope_config.max_pos);
@@ -1758,7 +1763,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_kernel(T* q_buf,
             k = add(k, k_bias);
         }
 
-        apply_rope<T, Vec_t, ROPE_STYLE>(rope_config, k, reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+        apply_rope<T, Vec_t, ROPE_STYLE>(rope_config, k, reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
         __syncthreads();
 
@@ -2256,6 +2261,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_kernel(T* q_buf,
 
     int position_id = position_ids[token_idx * rope_config.index_factor];
     int sequence_length = sequence_lengths[token_idx];
+    const int rope_seq_len = ROPE_STYLE == RopeStyle::DynamicNTK ? sequence_length + 1 : seq_len;
 
     if (bidy < max_q_bidy) {
         Vec_t q[2];
@@ -2294,7 +2300,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_kernel(T* q_buf,
             }
 
             apply_rope<T, Vec_t, ROPE_STYLE>(
-                rope_config, q[q_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+                rope_config, q[q_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
             if (use_logn_attn) {
                 logn_attention(q[q_store_idx], seq_idx, rope_config.max_pos);
@@ -2311,7 +2317,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_kernel(T* q_buf,
         }
 
         apply_rope<T, Vec_t, ROPE_STYLE>(
-            rope_config, q[q_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+            rope_config, q[q_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
         if (use_logn_attn) {
             logn_attention(q[q_store_idx], seq_idx, rope_config.max_pos);
@@ -2368,7 +2374,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_kernel(T* q_buf,
             }
 
             apply_rope<T, Vec_t, ROPE_STYLE>(
-                rope_config, k[k_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+                rope_config, k[k_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
             __syncthreads();
 
@@ -2395,7 +2401,7 @@ __global__ void decode_add_fusedQKV_bias_transpose_non_int8_kernel(T* q_buf,
         }
 
         apply_rope<T, Vec_t, ROPE_STYLE>(
-            rope_config, k[k_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, seq_len);
+            rope_config, k[k_store_idx], reinterpret_cast<T*>(smem_), tidx, position_id, rope_seq_len);
 
         __syncthreads();
 
@@ -2685,7 +2691,8 @@ void invokeDecodeAddFusedQKVBiasTranspose(T* q_buf,
                                                  const bool store_q,                                                   \
                                                  const bool store_kv,                                                  \
                                                  const bool store_cache,                                               \
-                                                 cudaStream_t stream)
+                                                 cudaStream_t stream,                                                  \
+                                                 const int* rope_input_lengths)
 INSTANTIATEADDFUSEDQKVBIASTRANSPOSE(float);
 INSTANTIATEADDFUSEDQKVBIASTRANSPOSE(half);
 #ifdef ENABLE_BF16

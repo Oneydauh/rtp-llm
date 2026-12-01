@@ -57,7 +57,8 @@ void invokeAddFusedQKVBiasTranspose(T*                             q_no_transpos
                                     const bool                     store_q,
                                     const bool                     store_kv,
                                     const bool                     store_cache,
-                                    cudaStream_t                   stream);
+                                    cudaStream_t                   stream,
+                                    const int*                     rope_input_lengths = nullptr);
 
 template<typename T>
 void invokeDecodeAddFusedQKVBiasTranspose(T*               q_buf,

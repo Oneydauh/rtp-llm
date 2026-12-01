@@ -115,6 +115,17 @@ void invokeFusedQKVBiasTransposeHelper(const torch::Tensor& qkv,
         store_cache = false;
     }
 
+    const int* rope_input_lengths = nullptr;
+    if (prefix_prompt_param.max_prefix_prompt_length > 0) {
+        if (params->rope_input_lengths.defined() && params->rope_input_lengths.numel() >= batch_size) {
+            rope_input_lengths = params->rope_input_lengths.data_ptr<int>();
+        }
+    } else if (params->rope_total_lengths.defined() && params->rope_total_lengths.numel() >= batch_size) {
+        rope_input_lengths = params->rope_total_lengths.data_ptr<int>();
+    } else if (params->rope_input_lengths.defined() && params->rope_input_lengths.numel() >= batch_size) {
+        rope_input_lengths = params->rope_input_lengths.data_ptr<int>();
+    }
+
     DISPATCH_CUDA_FUNCTION_DATA_TYPE(
         torchDTypeToDataType(qkv.dtype()),
         invokeAddFusedQKVBiasTranspose,
@@ -147,7 +158,8 @@ void invokeFusedQKVBiasTransposeHelper(const torch::Tensor& qkv,
         store_q,
         store_kv,
         store_cache,
-        stream);
+        stream,
+        rope_input_lengths);
 }
 }  // namespace
 
@@ -172,6 +184,22 @@ PpuFusedRopeParamsPtr FusedRopeKVCachePrefillOpBase::prepare(torch_ext::PyAttent
     attn_params->prefix_lengths = attn_inputs.prefix_lengths;
     attn_params->kv_block_array.cache_type = attn_configs_.kv_cache_dtype;
     attn_params->padding_offset = attn_inputs.padding_offset;
+
+    if (attn_inputs.context_parallel_info.has_value()
+        && attn_inputs.context_parallel_info->prefill_actual_input_lengths_cpu.defined()
+        && attn_inputs.context_parallel_info->prefill_actual_input_lengths_cpu.numel() > 0) {
+        auto device = attn_inputs.cu_seqlens_device.device();
+        auto actual_lengths =
+            attn_inputs.context_parallel_info->prefill_actual_input_lengths_cpu.to(device, torch::kInt32).contiguous();
+        attn_params->rope_input_lengths = actual_lengths;
+        if (attn_params->max_prefix_length > 0 && attn_inputs.prefix_lengths.defined()
+            && attn_inputs.prefix_lengths.numel() >= actual_lengths.numel()) {
+            attn_params->rope_total_lengths =
+                (actual_lengths
+                 + attn_inputs.prefix_lengths.slice(0, 0, actual_lengths.numel()).to(device, torch::kInt32))
+                    .contiguous();
+        }
+    }
 
     if (attn_inputs.context_parallel_info.has_value()
         && attn_inputs.context_parallel_info->prefill_shuffle_indices.defined()) {
