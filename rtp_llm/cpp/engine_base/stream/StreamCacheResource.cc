@@ -1277,6 +1277,22 @@ bool StreamCacheResource::reuseCache() const {
     if (stream_->generateConfig()->isPrefillOnly() || stream_->bypass_cache_for_admitted_capture_) {
         return false;
     }
+    if (resource_context_.cache_manager) {
+        // A short prefill and a long prefill can have identical prefix tokens
+        // but different rotated keys. Gate both cross-request lookup and
+        // publication, including a short request that grew during decode.
+        // Target verification writes KV using the full scoring window, even
+        // when rejection leaves the committed length below the NTK boundary.
+        // Reserve includes its anchor (already counted in seqLength()).
+        const bool   initial_prefill = stream_->isContextStream() && stream_->seqLength() == stream_->inputLength();
+        const size_t reserve         = initial_prefill ? 0 : stream_->reserveStep();
+        if (!resource_context_.cache_manager->cacheConfig().hasLengthIndependentRope(
+                std::max(stream_->inputLength(), stream_->seqLength()), reserve > 0 ? reserve - 1 : 0)) {
+            return false;
+        }
+    }
+    // AND logic: global REUSE_CACHE=1 AND per-request reuse_cache both must be true.
+    // Per-request field flows frontend → FlexLB → engine via protobuf.
     return resource_context_.reuse_cache && (resource_context_.ignore_request_cache_switches || stream_->reuseCache());
 }
 
