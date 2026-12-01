@@ -456,15 +456,36 @@ class FrontendApp(object):
         # Tests and embedders inject a client; start() builds it after on_prebind.
         self._grpc_client = client
 
+    @staticmethod
+    def _normalize_startup_health_check_timeout(timeout: int) -> Optional[int]:
+        if timeout == -1:
+            return None
+        if timeout <= 0:
+            logging.warning(
+                "invalid startup_health_check_timeout=%s; using 3600",
+                timeout,
+            )
+            return 3600
+        return timeout
+
     async def _wait_backend_health_ready_impl(self) -> None:
-        """Loop until backend gRPC health_check returns ok (used when PD 不分离)."""
-        timeout_s = 3600
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
+        """Wait for this worker's backend within the configured startup budget."""
+        timeout_s = self._normalize_startup_health_check_timeout(
+            self.server_config.startup_health_check_timeout
+        )
+        try:
+            await asyncio.wait_for(self._poll_backend_health(), timeout=timeout_s)
+        except asyncio.TimeoutError as exc:
+            raise RuntimeError(
+                f"Backend health_check did not become ready within {timeout_s}s"
+            ) from exc
+
+    async def _poll_backend_health(self) -> None:
+        while True:
             try:
                 if self.frontend_server.is_embedding:
-                    # Each worker must reconnect its own pooled channel before
-                    # accepting requests; another worker's health is insufficient.
+                    # Each frontend has its own pooled channel. A successful
+                    # probe on a different worker doesn't make this one ready.
                     ready = await self.frontend_server._embedding_endpoint.health_check()
                 else:
                     response = await self.grpc_client.post_request("health_check", {})
@@ -484,9 +505,6 @@ class FrontendApp(object):
                     e,
                 )
             await asyncio.sleep(1)
-        raise RuntimeError(
-            "Backend health_check did not become ready within %ds" % timeout_s
-        )
 
     def _init_grpc_client(self) -> None:
         """Resolve backend addresses and build the RPC client.
