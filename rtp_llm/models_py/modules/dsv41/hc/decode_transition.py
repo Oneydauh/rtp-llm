@@ -32,7 +32,16 @@ def cross_layer_mhc_enabled() -> bool:
 def _plain_decode_block(layer) -> bool:
     from rtp_llm.models_py.modules.dsv41.block import Block
 
-    return type(layer) is Block
+    cls = type(layer)
+    # The direct checkpoint block replaces construction, not execution. Don't
+    # inherit this opt-in into further subclasses that can override semantics.
+    cls_dict = cls.__dict__
+    return cls is Block or (
+        "_dsv41_native_decode_block" in cls_dict
+        and cls_dict["_dsv41_native_decode_block"] is Block
+        and Block in cls.__bases__
+        and cls.forward_decode is Block.forward_decode
+    )
 
 
 def has_delayed_post_connection(layer, next_layer) -> bool:

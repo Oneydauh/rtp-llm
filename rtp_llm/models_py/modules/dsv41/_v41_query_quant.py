@@ -315,7 +315,12 @@ def try_project_quantized_qkv(attn, x, quantized_input=None, *, pdl: bool = Fals
         linear = attn.wq_a_wkv
     except AttributeError:
         linear = None
-    if not isinstance(attn.wq_b, V41MXFP8Linear):
+    wq_b_owner = attn.wq_b
+    try:
+        wq_b = wq_b_owner.v41_runtime_linear
+    except AttributeError:
+        wq_b = wq_b_owner
+    if not issubclass(type(wq_b), V41MXFP8Linear):
         return None
     if not is_supported(linear, x, attn.q_norm, attn.q_lora_rank):
         return None

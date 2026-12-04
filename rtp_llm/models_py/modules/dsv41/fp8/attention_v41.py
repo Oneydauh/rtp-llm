@@ -582,6 +582,10 @@ def _prefill_sparse_plan(shared, key, candidates, visible, key_count, block_size
 
 
 class AttentionV41FP8(AttentionFP8):
+    # Also inherited by the checkpoint-owning attention, which uses these
+    # same forward methods but has a distinct construction/lifetime.
+    v41_group32_attention = True
+
     def __init__(self, *args, v41_config, shared_attention, **kwargs):
         ratio = int(kwargs["compress_ratio"])
         if ratio not in (0, 1, 2):
@@ -805,12 +809,17 @@ class AttentionV41FP8(AttentionFP8):
         ):
             from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
-            if type(self.wo_b) is V41MXFP8Linear:
+            wo_b_owner = self.wo_b
+            try:
+                wo_b = wo_b_owner.v41_runtime_linear
+            except AttributeError:
+                wo_b = wo_b_owner
+            if type(wo_b) is V41MXFP8Linear:
                 quantized = _v41_output_projection._try_grouped_output_quant_supported(
                     o, freqs, self._wo_a_stk_w, self._wo_a_stk_s, workspace
                 )
                 if quantized is not None:
-                    return self.wo_b.forward_quantized(*quantized, out=out)
+                    return wo_b.forward_quantized(*quantized, out=out)
 
             projected = _v41_output_projection.grouped_output_projection(
                 o, freqs, self._wo_a_stk_w, self._wo_a_stk_s, workspace=workspace
@@ -2117,12 +2126,17 @@ class AttentionV41FP8(AttentionFP8):
                 device=rows_input.device,
             )
             use_quant_idx = False
+            index_wq = self.index_wq
             if qr_quantized is not None:
                 from rtp_llm.models_py.modules.dsv41.utils import V41MXFP8Linear
 
-                use_quant_idx = isinstance(self.index_wq, V41MXFP8Linear)
+                try:
+                    index_wq = index_wq.v41_runtime_linear
+                except AttributeError:
+                    pass
+                use_quant_idx = issubclass(type(index_wq), V41MXFP8Linear)
             if use_quant_idx:
-                q = self.index_wq.forward_quantized(*qr_quantized).view(
+                q = index_wq.forward_quantized(*qr_quantized).view(
                     -1, self.index_n_heads, self.index_head_dim
                 )
             else:
@@ -3211,10 +3225,15 @@ class AttentionV41FP8(AttentionFP8):
                     ),
                 )
         if index_q is None:
+            index_wq = self.index_wq
+            try:
+                index_wq = index_wq.v41_runtime_linear
+            except AttributeError:
+                pass
             index_q = (
-                self.index_wq.forward_quantized(*qr_quantized)
+                index_wq.forward_quantized(*qr_quantized)
                 if qr_quantized is not None
-                and isinstance(self.index_wq, V41MXFP8Linear)
+                and issubclass(type(index_wq), V41MXFP8Linear)
                 else self._lin(self.index_wq, qr.reshape(T, -1))
             )
         q = index_q.view(T, self.index_n_heads, self.index_head_dim)
