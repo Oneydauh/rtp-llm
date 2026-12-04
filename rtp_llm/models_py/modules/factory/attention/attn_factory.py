@@ -6,7 +6,7 @@ from rtp_llm.config.cuda_graph import (
     GenerationPrefillCudaGraphUnsupportedBackend,
 )
 from rtp_llm.device.device_type import DeviceType, get_device_type
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.modules.factory.attention.fmha_impl_base import (
     FMHAImplBase,
     MlaImplBase,

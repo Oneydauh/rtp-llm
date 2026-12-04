@@ -1,3 +1,5 @@
+load("//rtp_llm/models_py:checkpoint_test_platforms.bzl", "checkpoint_reader_test_env")
+
 filegroup(
     name = "testdata",
     srcs = glob([
@@ -222,6 +224,16 @@ py_test(
     deps = ["//rtp_llm:testlib"],
     tags = ["SM100_ARM_CU13"],
     exec_properties = {"gpu": "SM100_ARM_CU13", "gpu_count": "1"},
+)
+
+py_test(
+    name = "deepseek_v41_newloader_test",
+    srcs = ["deepseek_v41_newloader_test.py"],
+    env = checkpoint_reader_test_env(),
+    deps = ["//rtp_llm:testlib", "//rtp_llm/models_py:new_loader_core", "//rtp_llm:fastsafetensors"] + select({
+        "@//:using_rocm": ["//rtp_llm:fast-safetensors"],
+        "//conditions:default": [],
+    }),
 )
 
 py_test(
