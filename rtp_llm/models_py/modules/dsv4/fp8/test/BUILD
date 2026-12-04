@@ -10,6 +10,7 @@ _DSV4_FP8_TEST_DEPS = [
 
 # Numerical kernels and the associated metadata/pool boundary regressions.
 _GPU_TESTS = [
+    "test_owned_shared_quant_linear",
     "test_bf16_gemm_fp32",
     "test_compressor_disable_raw_path",
     "test_compressor_forward_flat_input",
@@ -109,6 +110,13 @@ dsv4_py_test(
     ]
 ]
 
+# CPU tensor-layout equivalence. The optional NAS fixture is opt-in.
+py_test(
+    name = "test_mega_owned_weights",
+    srcs = ["test_mega_owned_weights.py"],
+    deps = _DSV4_FP8_TEST_DEPS,
+)
+
 # Compares locally constructed F.linear/cat expressions, not CompressorFP8.
 dsv4_py_test(
     name = "test_compressor_gemm_merge",
@@ -172,6 +180,7 @@ test_suite(
         ":test_indexer_cp_padded_gather_triton_x86",
         ":test_indexer_fp8_score_x86",
         ":test_no_recompile_x86",
+        ":test_owned_shared_quant_linear_x86",
         ":test_prefill_common_metadata_cuda_x86",
         ":test_swa_cp_packed_gather_triton_x86",
         ":test_swa_fp8_kv_roundtrip_x86",
