@@ -1,13 +1,15 @@
+from __future__ import annotations
+
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 from torch import nn
 
 from rtp_llm.config.mega_moe import MEGA_MOE_STRATEGIES, MegaMoeExecutionPolicy
 from rtp_llm.config.model_config import ModelConfig
-from rtp_llm.model_loader.model_weight_info import ModelWeights
+from rtp_llm.models_py.model_weights import ModelWeights
 from rtp_llm.models_py.model_desc.block_map import get_layer_caches_for_groups
 from rtp_llm.models_py.model_desc.cp_mtp_hidden_handoff import CpMtpHiddenHandoff
 from rtp_llm.models_py.model_desc.generic_moe import GenericMoeLayer, GenericMoeModel
@@ -17,7 +19,6 @@ from rtp_llm.models_py.modules import (
     CausalAttention,
     DenseMLP,
     Embedding,
-    FMHAImplBase,
     MlaAttention,
     RMSResNorm,
 )
@@ -37,10 +38,13 @@ from rtp_llm.models_py.modules.hybrid.glm5_cmp import (
     should_enable_glm5_cmp,
 )
 from rtp_llm.ops import HWKernelConfig, MoeConfig, ParallelismConfig, RoleType
-from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer, dsa_layer_skips_topk
 from rtp_llm.models_py.utils.expert_load_monitor import ExpertLoadContext, expert_load_for_layer
 from rtp_llm.utils.model_weight import W
+
+if TYPE_CHECKING:
+    from rtp_llm.models_py.modules import FMHAImplBase
+    from rtp_llm.ops.compute_ops import LayerKVCache, PyModelInputs, PyModelOutputs
 
 try:
     from rtp_llm.models_py.modules.factory.linear.impl.cuda.fp8_gemm_linear import (
@@ -667,8 +671,7 @@ class Glm5ModelBase(CpMtpHiddenHandoff, GenericMoeModel):
                 if self.kv_cache is not None:
                     tags = (
                         ("default", "indexer_kv")
-                        if isinstance(layer.self_attn, MlaAttention)
-                        and layer.self_attn.has_indexer
+                        if layer.self_attn.has_indexer
                         else ("default",)
                     )
                     caches = get_layer_caches_for_groups(self.kv_cache, idx, tags)
